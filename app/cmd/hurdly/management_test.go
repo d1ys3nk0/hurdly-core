@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -136,6 +137,16 @@ func TestManagedRuntimeReloadAndControls(t *testing.T) {
 	if !strings.Contains(diagnose(), `"route":"block"`) {
 		t.Fatal("valid reload not applied")
 	}
+	proxyURL, _ := url.Parse("http://" + proxy)
+	traffic := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}, Timeout: time.Second}
+	blockedResponse, _ := traffic.Get("http://private-destination.example/")
+	if blockedResponse != nil {
+		blockedResponse.Body.Close()
+	}
+	if code, body := request("GET", "/v1/metrics", ""); code != 200 || strings.Contains(body, "private-destination") || strings.Contains(body, `"blocked_total":0`) {
+		t.Fatalf("blocked metric: %d %s", code, body)
+	}
+
 	if code, b := request("POST", "/v1/overrides", `{"policy":"r","rules":[{"name":"saved","domain":"example.test","action":"direct"}]}`); code != 200 {
 		t.Fatal(code, b)
 	}
@@ -194,6 +205,9 @@ func TestHookBoundedAndEnvironmentExcluded(t *testing.T) {
 }
 
 func TestCLISelectAndResurvey(t *testing.T) {
+	var fail atomic.Bool
+	held := make(chan struct{}, 1)
+	release := make(chan struct{})
 	exit := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		c, b, e := w.(http.Hijacker).Hijack()
 		if e != nil {
@@ -206,6 +220,14 @@ func TestCLISelectAndResurvey(t *testing.T) {
 			return
 		}
 		req.Body.Close()
+		if req.URL.Path == "/held" {
+			held <- struct{}{}
+			<-release
+		}
+		if fail.Load() {
+			fmt.Fprint(c, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+			return
+		}
 		fmt.Fprint(c, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx")
 	}))
 	defer exit.Close()
@@ -325,7 +347,61 @@ func TestCLISelectAndResurvey(t *testing.T) {
 	if got = diagnose("example.test"); got.ObservedExit != "unknown" {
 		t.Fatalf("stale observation %+v", got)
 	}
+	scrape := func() (int64, uint64, bool, *float64, string) {
+		resp, err := client.Do(context.Background(), "GET", "/v1/metrics", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		data, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var m struct {
+			TCP   int64 `json:"active_tcp"`
+			Pools []struct {
+				Ready    bool     `json:"ready"`
+				Age      *float64 `json:"probe_age_seconds"`
+				Failures uint64   `json:"probe_failures_total"`
+			} `json:"pools"`
+		}
+		if err := json.Unmarshal(data, &m); err != nil || len(m.Pools) != 1 {
+			t.Fatalf("metrics: %s %v", data, err)
+		}
+		if strings.Contains(string(data), "example.test") || strings.Contains(string(data), exit.URL) {
+			t.Fatalf("metrics contains destination or provider: %s", data)
+		}
+		return m.TCP, m.Pools[0].Failures, m.Pools[0].Ready, m.Pools[0].Age, string(data)
+	}
+	_, before, ready, age, _ := scrape()
+	if !ready || age == nil {
+		t.Fatal("qualified pool has no completion age")
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		resp, err := traffic.Get("http://example.test/held")
+		if err == nil {
+			resp.Body.Close()
+		}
+	}()
+	select {
+	case <-held:
+	case <-time.After(3 * time.Second):
+		t.Fatal("flow did not reach exit")
+	}
+	tcp, _, _, _, body := scrape()
+	if tcp < 1 {
+		t.Fatalf("active flow missing: %s", body)
+	}
+	close(release)
+	<-done
+	fail.Store(true)
 	run("resurvey", "p")
+	_, after, _, age, body := scrape()
+	if after <= before || age == nil {
+		t.Fatalf("failed probe missing: %s", body)
+	}
 }
 
 func TestEventTokenFileMustDiffer(t *testing.T) {

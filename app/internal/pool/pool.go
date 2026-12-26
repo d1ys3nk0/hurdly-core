@@ -100,18 +100,22 @@ func (p *Pool) publish(s Snapshot) {
 func (p *Pool) RecordProbe(d health.Decision) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	completed := false
+	completed := p.probeCompleted
 	for _, target := range d.Results {
 		for _, measurement := range target {
-			completed = true
+			if measurement.At.IsZero() || measurement.Duration <= 0 {
+				continue
+			}
+			end := measurement.At.Add(measurement.Duration)
+			if end.After(completed) {
+				completed = end
+			}
 			if !measurement.OK {
 				p.probeFailures++
 			}
 		}
 	}
-	if completed {
-		p.probeCompleted = time.Now()
-	}
+	p.probeCompleted = completed
 }
 
 // Round shares measurements among distinct pools in one survey wave.

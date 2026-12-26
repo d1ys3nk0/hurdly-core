@@ -406,3 +406,20 @@ func TestBoundBatchSharesFreshMeasurementsAcrossPools(t *testing.T) {
 		t.Fatalf("old batch reused: %d %d", hits[0].Load(), hits[1].Load())
 	}
 }
+
+func TestProbeCompletionUsesMeasurementTime(t *testing.T) {
+	p := new(Pool)
+	start := time.Now().Add(-time.Minute).Round(0)
+	decision := health.Decision{Results: [][]health.Measurement{{{At: start, Duration: time.Second, OK: false}}}}
+	p.RecordProbe(decision)
+	first := p.Snapshot()
+	if !first.ProbeCompleted.Equal(start.Add(time.Second)) || first.ProbeFailures != 1 {
+		t.Fatalf("first: %+v", first)
+	}
+	p.RecordProbe(decision)
+	p.RecordProbe(health.Decision{Results: [][]health.Measurement{{{}}}})
+	later := p.Snapshot()
+	if !later.ProbeCompleted.Equal(first.ProbeCompleted) || later.ProbeFailures != 2 {
+		t.Fatalf("shared or incomplete measurement: %+v", later)
+	}
+}
