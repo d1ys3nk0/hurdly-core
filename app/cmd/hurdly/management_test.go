@@ -230,3 +230,16 @@ func TestCLISelectAndResurvey(t *testing.T) {
 	}
 	run("resurvey", "p")
 }
+
+func TestEventTokenFileMustDiffer(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "token")
+	if err := os.WriteFile(path, []byte(strings.Repeat("x", 32)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HURDLY_CONTROL_TOKEN_FILE", path)
+	t.Setenv("HURDLY_EVENTS_TOKEN_FILE", path)
+	if _, _, err := startManaged(context.Background(), "", nil); err == nil {
+		t.Fatal("same token accepted")
+	}
+}

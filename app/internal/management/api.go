@@ -126,6 +126,14 @@ func (h *Hub) unsubscribe(ch chan Event) {
 
 // Handler requires a nonempty bearer token and a backend. All endpoints are protected.
 func Handler(token string, backend Backend, hub *Hub) (http.Handler, error) {
+	return HandlerWithEvents(token, "", backend, hub)
+}
+
+// HandlerWithEvents optionally accepts a distinct token for event subscriptions only.
+func HandlerWithEvents(token, eventsToken string, backend Backend, hub *Hub) (http.Handler, error) {
+	if eventsToken != "" && eventsToken == token {
+		return nil, errors.New("event token must differ from control token")
+	}
 	if token == "" || backend == nil || hub == nil {
 		return nil, errors.New("token, backend and event hub are required")
 	}
@@ -203,7 +211,10 @@ func Handler(token string, backend Backend, hub *Hub) (http.Handler, error) {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		const prefix = "Bearer "
 		auth := r.Header.Get("Authorization")
-		if !strings.HasPrefix(auth, prefix) || subtle.ConstantTimeCompare([]byte(strings.TrimPrefix(auth, prefix)), []byte(token)) != 1 {
+		provided := strings.TrimPrefix(auth, prefix)
+		controlOK := subtle.ConstantTimeCompare([]byte(provided), []byte(token)) == 1
+		eventsOK := eventsToken != "" && r.Method == http.MethodGet && r.URL.Path == "/v1/events" && subtle.ConstantTimeCompare([]byte(provided), []byte(eventsToken)) == 1
+		if !strings.HasPrefix(auth, prefix) || (!controlOK && !eventsOK) {
 			w.Header().Set("WWW-Authenticate", "Bearer")
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return

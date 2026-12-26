@@ -231,3 +231,43 @@ func TestEventStreamSurvivesIdleWriteDeadline(t *testing.T) {
 		t.Fatalf("idle update: %+v %v", event, err)
 	}
 }
+
+func TestEventsCredentialScope(t *testing.T) {
+	hub, _ := management.NewHub(2, 2)
+	if _, err := management.HandlerWithEvents("control", "control", backend{}, hub); err == nil {
+		t.Fatal("same token accepted")
+	}
+	handler, err := management.HandlerWithEvents("control", "events", backend{}, hub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := management.Listen("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &http.Server{Handler: handler, ReadHeaderTimeout: time.Second}
+	go server.Serve(listener)
+	defer server.Close()
+	client, _ := management.NewClient(listener.Addr().String(), "events")
+	for _, tc := range []struct{ method, path string }{{"GET", "/v1/status"}, {"POST", "/v1/reload"}, {"POST", "/v1/events"}} {
+		res, err := client.Do(context.Background(), tc.method, tc.path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != http.StatusUnauthorized {
+			t.Fatal(tc, res.Status)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	res, err := client.Do(ctx, "GET", "/v1/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	var event management.Event
+	if err = json.NewDecoder(res.Body).Decode(&event); err != nil || event.Type != "snapshot" {
+		t.Fatal(event, err)
+	}
+}

@@ -7,3 +7,5 @@ Run `hurdly run CONFIG.json` with those settings to enable the API. Without the 
 Reload accepts policy changes only. Invalid configurations or changes to other resources fail without replacing the active policy. Source import failures and incomplete pool qualification remain visible through readiness; they do not prove an end-to-end transfer.
 
 Optional `HURDLY_HOOK_START` and `HURDLY_HOOK_STOP` name absolute executable paths. Each runs without a shell or inherited environment, with output discarded and a five-second limit. On Darwin and Linux, the process group is terminated when the hook completes or times out. Hooks are unsupported on other platforms. A start-hook failure prevents managed startup; a stop-hook failure produces a generic warning. Hook programs must not detach from their process group.
+
+Optionally set `HURDLY_EVENTS_TOKEN_FILE` on the running process to a separate private token file with the same validation rules. This token authorizes only `GET /v1/events`; it must differ from the control token.

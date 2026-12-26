@@ -114,22 +114,9 @@ func controlSettings() (string, string, error) {
 	if path == "" {
 		return "", "", errors.New("HURDLY_CONTROL_TOKEN_FILE is required")
 	}
-	f, err := os.Open(path)
+	token, err := readTokenFile(path)
 	if err != nil {
-		return "", "", errors.New("cannot open control token file")
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
-		return "", "", errors.New("control token file must be private and regular")
-	}
-	b, err := io.ReadAll(io.LimitReader(f, 4097))
-	if err != nil || len(b) > 4096 {
-		return "", "", errors.New("invalid control token file")
-	}
-	token := strings.TrimSpace(string(b))
-	if len(token) < 32 || strings.ContainsAny(token, "\r\n") {
-		return "", "", errors.New("invalid control token")
+		return "", "", err
 	}
 	address := os.Getenv("HURDLY_CONTROL_ADDRESS")
 	if address == "" {
@@ -137,10 +124,40 @@ func controlSettings() (string, string, error) {
 	}
 	return address, token, nil
 }
+func readTokenFile(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", errors.New("cannot open token file")
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
+		return "", errors.New("token file must be private and regular")
+	}
+	b, err := io.ReadAll(io.LimitReader(f, 4097))
+	if err != nil || len(b) > 4096 {
+		return "", errors.New("invalid token file")
+	}
+	token := strings.TrimSpace(string(b))
+	if len(token) < 32 || strings.ContainsAny(token, "\r\n") {
+		return "", errors.New("invalid token")
+	}
+	return token, nil
+}
 func startManaged(ctx context.Context, path string, c *config.Config) (*engine.PortableRuntime, func(), error) {
 	address, token, err := controlSettings()
 	if err != nil {
 		return nil, nil, err
+	}
+	eventsToken := ""
+	if eventPath := os.Getenv("HURDLY_EVENTS_TOKEN_FILE"); eventPath != "" {
+		eventsToken, err = readTokenFile(eventPath)
+		if err != nil {
+			return nil, nil, err
+		}
+		if eventsToken == token {
+			return nil, nil, errors.New("event token must differ from control token")
+		}
 	}
 	startHook, stopHook := os.Getenv("HURDLY_HOOK_START"), os.Getenv("HURDLY_HOOK_STOP")
 	for _, path := range []string{startHook, stopHook} {
@@ -166,7 +183,7 @@ func startManaged(ctx context.Context, path string, c *config.Config) (*engine.P
 		return nil, nil, err
 	}
 	m.runtime = runtime
-	handler, err := management.Handler(token, m, hub)
+	handler, err := management.HandlerWithEvents(token, eventsToken, m, hub)
 	if err != nil {
 		runtime.Close()
 		listener.Close()
