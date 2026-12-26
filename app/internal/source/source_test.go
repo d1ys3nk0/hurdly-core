@@ -3,6 +3,7 @@ package source_test
 import (
 	"context"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -137,5 +138,23 @@ func TestFetchCancellationAndTruncation(t *testing.T) {
 		if got, err := source.Import(context.Background(), []source.Input{{Name: "a", URL: srv.URL + path}}, source.Options{Roots: roots}); err == nil || got != nil {
 			t.Fatalf("accepted %s", path)
 		}
+	}
+}
+
+func TestErrorCategoriesAndEquivalentReality(t *testing.T) {
+	for _, tc := range []struct {
+		data     string
+		category source.ErrorCategory
+	}{{"vless://11111111-1111-1111-1111-111111111111@proxy.example:443?security=reality&pqv=secret", source.ErrorUnsupported}, {"not a format secret", source.ErrorMalformed}, {`{"outbounds":[{"type":"socks","server":"host","server_port":1,"detour":"secret"}]}`, source.ErrorUnsupported}} {
+		_, err := source.Import(context.Background(), []source.Input{{Name: "a", Data: []byte(tc.data)}}, source.Options{})
+		var e *source.ImportError
+		if !errors.As(err, &e) || e.Index != 0 || e.Category != tc.category || strings.Contains(err.Error(), "secret") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	}
+	base := "vless://11111111-1111-1111-1111-111111111111@proxy.example:443?security=reality&fp=chrome&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid="
+	got, err := source.Import(context.Background(), []source.Input{{Name: "a", Data: []byte(base + "ABCD")}, {Name: "b", Data: []byte(base + "abcd&sni=proxy.example")}}, source.Options{})
+	if err != nil || len(got) != 1 || len(got[0].Membership) != 2 {
+		t.Fatalf("equivalence: %v %d", err, len(got))
 	}
 }

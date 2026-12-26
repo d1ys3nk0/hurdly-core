@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -38,7 +39,24 @@ type Options struct{ Roots *x509.CertPool }
 
 const maxBytes = 1 << 20
 
-var invalid = errors.New("unsupported or invalid source")
+var invalid = errors.New("malformed source")
+var unsupported = errors.New("unsupported source option")
+
+type ErrorCategory string
+
+const (
+	ErrorFetch       ErrorCategory = "fetch"
+	ErrorMalformed   ErrorCategory = "malformed"
+	ErrorUnsupported ErrorCategory = "unsupported"
+)
+
+// ImportError identifies a failed input without exposing its contents.
+type ImportError struct {
+	Index    int
+	Category ErrorCategory
+}
+
+func (e *ImportError) Error() string { return fmt.Sprintf("source[%d]: %s", e.Index, e.Category) }
 
 // Import returns no candidates on any fetch or parse failure.
 func Import(ctx context.Context, inputs []Input, opts Options) ([]Candidate, error) {
@@ -87,11 +105,15 @@ func Import(ctx context.Context, inputs []Input, opts Options) ([]Candidate, err
 	indexes := map[string]int{}
 	for i, in := range inputs {
 		if errs[i] != nil {
-			return nil, invalid
+			return nil, &ImportError{Index: i, Category: ErrorFetch}
 		}
 		nodes, err := parse(data[i])
 		if err != nil {
-			return nil, invalid
+			category := ErrorMalformed
+			if errors.Is(err, unsupported) {
+				category = ErrorUnsupported
+			}
+			return nil, &ImportError{Index: i, Category: category}
 		}
 		for _, n := range nodes {
 			b, err := json.Marshal(n.options)
@@ -188,7 +210,7 @@ func parse(data []byte) ([]node, error) {
 		}
 		n, e := link(line)
 		if e != nil {
-			return nil, invalid
+			return nil, e
 		}
 		nodes = append(nodes, n)
 	}
@@ -226,7 +248,7 @@ func link(s string) (node, error) {
 	switch kind {
 	case "socks", "http":
 		if len(q) != 0 {
-			return node{}, invalid
+			return node{}, unsupported
 		}
 		if u.User != nil {
 			n.Username = u.User.Username()
@@ -244,14 +266,14 @@ func link(s string) (node, error) {
 			switch k {
 			case "security", "sni", "fp", "pbk", "sid", "flow", "encryption", "type":
 			default:
-				return node{}, invalid
+				return node{}, unsupported
 			}
 		}
 		if v := q.Get("encryption"); v != "" && v != "none" {
-			return node{}, invalid
+			return node{}, unsupported
 		}
 		if v := q.Get("type"); v != "" && v != "tcp" {
-			return node{}, invalid
+			return node{}, unsupported
 		}
 		n.Flow = q.Get("flow")
 		switch q.Get("security") {
@@ -284,7 +306,7 @@ func link(s string) (node, error) {
 			switch k {
 			case "sni", "insecure":
 			default:
-				return node{}, invalid
+				return node{}, unsupported
 			}
 		}
 		n.TLS = &jsonTLS{Enabled: true, ServerName: q.Get("sni")}
@@ -296,7 +318,7 @@ func link(s string) (node, error) {
 			return node{}, invalid
 		}
 	default:
-		return node{}, invalid
+		return node{}, unsupported
 	}
 	m, e := normalize(n)
 	if e != nil {
@@ -397,14 +419,20 @@ func parseJSON(data []byte) ([]node, error) {
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
-	if dec.Decode(&envelope) != nil || len(envelope.Outbounds) == 0 || len(envelope.Outbounds) > 4096 {
+	if e := dec.Decode(&envelope); e != nil {
+		if strings.HasPrefix(e.Error(), "json: unknown field ") {
+			return nil, unsupported
+		}
+		return nil, invalid
+	}
+	if len(envelope.Outbounds) == 0 || len(envelope.Outbounds) > 4096 {
 		return nil, invalid
 	}
 	out := make([]node, 0, len(envelope.Outbounds))
 	for _, n := range envelope.Outbounds {
 		m, e := normalize(n)
 		if e != nil {
-			return nil, invalid
+			return nil, e
 		}
 		out = append(out, node{options: m, label: n.Tag})
 	}
@@ -440,7 +468,7 @@ func normalize(n jsonNode) (map[string]any, error) {
 		}
 		m["password"] = n.Password
 	default:
-		return nil, invalid
+		return nil, unsupported
 	}
 	if n.TLS != nil {
 		t := n.TLS
@@ -448,7 +476,7 @@ func normalize(n jsonNode) (map[string]any, error) {
 			return nil, invalid
 		}
 		tm := map[string]any{"enabled": true}
-		if t.ServerName != "" {
+		if t.ServerName != "" && !strings.EqualFold(t.ServerName, n.Server) {
 			tm["server_name"] = t.ServerName
 		}
 		if t.Insecure {
@@ -479,7 +507,7 @@ func normalize(n jsonNode) (map[string]any, error) {
 			}
 			rm := map[string]any{"enabled": true, "public_key": r.PublicKey}
 			if r.ShortID != "" {
-				rm["short_id"] = r.ShortID
+				rm["short_id"] = strings.ToLower(r.ShortID)
 			}
 			tm["reality"] = rm
 		}
