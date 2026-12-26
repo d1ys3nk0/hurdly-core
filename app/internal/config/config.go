@@ -65,22 +65,39 @@ type Pool struct {
 	HealthProfile string   `json:"health_profile"`
 	Affinity      string   `json:"affinity,omitempty"`
 }
+type Rule struct {
+	Domain string `json:"domain,omitempty"`
+	CIDR   string `json:"cidr,omitempty"`
+	Action string `json:"action"`
+}
+
+type User struct {
+	Username string `json:"username"`
+	Password string `json:"password"`
+}
+
 type Policy struct {
-	Name       string `json:"name"`
-	KillSwitch *bool  `json:"kill_switch,omitempty"`
-	Fallback   string `json:"fallback,omitempty"`
+	Name          string `json:"name"`
+	DefaultAction string `json:"default_action,omitempty"`
+	Rules         []Rule `json:"rules,omitempty"`
+	KillSwitch    *bool  `json:"kill_switch,omitempty"`
+	Fallback      string `json:"fallback,omitempty"`
 }
 
 func (p Policy) KillSwitchEnabled() bool { return p.KillSwitch == nil || *p.KillSwitch }
 
 type Listener struct {
-	Name           string `json:"name"`
-	Type           string `json:"type"`
-	Listen         string `json:"listen"`
-	Pool           string `json:"pool"`
-	Policy         string `json:"policy"`
-	Authentication bool   `json:"authentication,omitempty"`
-	UDP            bool   `json:"udp,omitempty"`
+	Name           string   `json:"name"`
+	Type           string   `json:"type"`
+	Listen         string   `json:"listen"`
+	Pool           string   `json:"pool"`
+	Policy         string   `json:"policy"`
+	Authentication bool     `json:"authentication,omitempty"`
+	UDP            bool     `json:"udp,omitempty"`
+	Users          []User   `json:"users,omitempty"`
+	AllowedSources []string `json:"allowed_sources,omitempty"`
+	TUNAddress     []string `json:"tun_address,omitempty"`
+	TUNRoutes      []string `json:"tun_routes,omitempty"`
 }
 type Config struct {
 	Sources        []Source        `json:"sources"`
@@ -254,6 +271,22 @@ func (c *Config) validate() error {
 		if p.Fallback == "direct" && p.KillSwitchEnabled() {
 			return fmt.Errorf("policies[%d]: invalid fallback or direct fallback with kill switch enabled", i)
 		}
+		if p.DefaultAction != "" && !validAction(p.DefaultAction) {
+			return fmt.Errorf("policies[%d]: invalid default action", i)
+		}
+		for _, rule := range p.Rules {
+			if !validAction(rule.Action) || (rule.Domain == "") == (rule.CIDR == "") {
+				return fmt.Errorf("policies[%d]: invalid rule", i)
+			}
+			if rule.Domain != "" && (strings.TrimSpace(rule.Domain) != rule.Domain || strings.ContainsAny(rule.Domain, "/ :*")) {
+				return fmt.Errorf("policies[%d]: invalid rule", i)
+			}
+			if rule.CIDR != "" {
+				if _, _, err := net.ParseCIDR(rule.CIDR); err != nil {
+					return fmt.Errorf("policies[%d]: invalid rule", i)
+				}
+			}
+		}
 		policies[p.Name] = true
 	}
 	for i, l := range c.Listeners {
@@ -262,6 +295,29 @@ func (c *Config) validate() error {
 			return fmt.Errorf("listeners[%d]: missing or duplicate name, or unknown pool or policy reference", i)
 		}
 		names[l.Name] = true
+		seenUsers := map[string]bool{}
+		for _, user := range l.Users {
+			if !l.Authentication || l.Type == "tun" || user.Username == "" || user.Password == "" || seenUsers[user.Username] {
+				return invalid("listener users")
+			}
+			seenUsers[user.Username] = true
+		}
+		for _, source := range l.AllowedSources {
+			if _, _, err := net.ParseCIDR(source); err != nil {
+				return invalid("listener source")
+			}
+		}
+		if l.Type == "tun" && len(l.AllowedSources) > 0 {
+			return invalid("TUN source restrictions")
+		}
+		if l.Type != "tun" && (len(l.TUNAddress) > 0 || len(l.TUNRoutes) > 0) {
+			return invalid("TUN settings")
+		}
+		for _, prefix := range append(append([]string{}, l.TUNAddress...), l.TUNRoutes...) {
+			if _, _, err := net.ParseCIDR(prefix); err != nil {
+				return invalid("TUN prefix")
+			}
+		}
 		if l.Type != "http" && l.Type != "socks5" && l.Type != "tun" {
 			return invalid("listener type")
 		}
@@ -298,4 +354,8 @@ func (c *Config) validate() error {
 		return invalid("listeners")
 	}
 	return nil
+}
+
+func validAction(action string) bool {
+	return action == "direct" || action == "block" || action == "proxy"
 }

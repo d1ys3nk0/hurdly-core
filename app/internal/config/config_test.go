@@ -97,3 +97,31 @@ func TestHealthTargets(t *testing.T) {
 		t.Fatalf("defaults: %+v", p)
 	}
 }
+
+func TestRoutingConfiguration(t *testing.T) {
+	base := `{"sources":[{"name":"s","path":"nodes"}],"health_profiles":[{"name":"h","rounds":1,"successes":1}],"pools":[{"name":"p","sources":["s"],"health_profile":"h"}],"policies":[{"name":"r","default_action":"proxy","rules":[{"domain":"example.test","action":"direct"},{"cidr":"192.0.2.0/24","action":"block"}]}],"listeners":[{"name":"l","type":"http","listen":"127.0.0.1:8080","pool":"p","policy":"r","authentication":true,"users":[{"username":"alice","password":"secret"}],"allowed_sources":["127.0.0.0/8"]},{"name":"t","type":"tun","pool":"p","policy":"r","tun_address":["172.30.0.1/30"],"tun_routes":["198.18.0.0/15"]}]}`
+	cases := map[string]struct {
+		data  string
+		valid bool
+	}{
+		"valid":          {base, true},
+		"bad action":     {strings.Replace(base, `"action":"direct"`, `"action":"other"`, 1), false},
+		"bad cidr":       {strings.Replace(base, `192.0.2.0/24`, `invalid`, 1), false},
+		"ambiguous rule": {strings.Replace(base, `"domain":"example.test"`, `"domain":"example.test","cidr":"192.0.2.0/24"`, 1), false},
+		"bad source":     {strings.Replace(base, `127.0.0.0/8`, `invalid`, 1), false},
+		"empty password": {strings.Replace(base, `"password":"secret"`, `"password":""`, 1), false},
+		"bad tun":        {strings.Replace(base, `172.30.0.1/30`, `bad`, 1), false},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.json")
+			if err := os.WriteFile(path, []byte(tc.data), 0600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := config.Load(path)
+			if (err == nil) != tc.valid {
+				t.Fatalf("valid=%v, error=%v", tc.valid, err)
+			}
+		})
+	}
+}
