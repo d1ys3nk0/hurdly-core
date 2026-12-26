@@ -277,3 +277,42 @@ func TestProfileMutationDoesNotRetainOldQualification(t *testing.T) {
 	close(release)
 	<-done
 }
+
+type timedOutbound struct {
+	adapter.Outbound
+	delays []time.Duration
+	calls  atomic.Int32
+}
+
+func (f *timedOutbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	i := int(f.calls.Add(1)) - 1
+	client, server := net.Pipe()
+	go func() {
+		defer server.Close()
+		req, err := http.ReadRequest(bufio.NewReader(server))
+		if err == nil {
+			req.Body.Close()
+			time.Sleep(f.delays[i])
+			_, _ = io.WriteString(server, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx")
+		}
+	}()
+	return client, nil
+}
+func TestRealHealthMultiRoundMedianRanking(t *testing.T) {
+	a, b := &timedOutbound{delays: []time.Duration{5 * time.Millisecond, 80 * time.Millisecond, 5 * time.Millisecond}}, &timedOutbound{delays: []time.Duration{35 * time.Millisecond, 35 * time.Millisecond, 35 * time.Millisecond}}
+	ra, _ := health.NewRoute(a)
+	rb, _ := health.NewRoute(b)
+	pr := profile()
+	pr.Rounds = 3
+	pr.Successes = 3
+	cfg := Config{Minimum: 1, ActiveLimit: 1, Parallel: 2, SurveyTimeout: 2 * time.Second, Profile: pr}
+	p := new(Pool)
+	nodes := []Candidate{{Source: source.Candidate{ID: "a"}, Route: ra}, {Source: source.Candidate{ID: "b"}, Route: rb}}
+	if err := p.Survey(context.Background(), cfg, nodes, new(health.Monitor)); err != nil {
+		t.Fatal(err)
+	}
+	s := p.Snapshot()
+	if s.State != Ready || len(s.Active) != 1 || s.Active[0].ID != "a" || len(s.Reserve) != 1 || s.Reserve[0].ID != "b" || a.calls.Load() != 3 || b.calls.Load() != 3 {
+		t.Fatalf("actual health median: %+v calls %d %d", s, a.calls.Load(), b.calls.Load())
+	}
+}
