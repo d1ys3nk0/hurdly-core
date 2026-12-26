@@ -6,6 +6,7 @@ import (
 	"errors"
 	"sort"
 	"sync"
+	"time"
 
 	"github.com/d1ys3nk0/hurdly/app/internal/candidateroute"
 	"github.com/d1ys3nk0/hurdly/app/internal/pool"
@@ -21,6 +22,7 @@ type Selector struct {
 	pool          *pool.Pool
 	candidates    map[string]candidateroute.Candidate
 	loads         map[string]uint64
+	credits       map[string]int64
 }
 
 // New binds selection to the same candidate routes and pool used for qualification.
@@ -29,7 +31,7 @@ func New(mode string, p *pool.Pool, candidates []candidateroute.Candidate) (*Sel
 		return nil, errors.New("invalid selection configuration")
 	}
 	switch mode {
-	case "failover", "fastest", "round-robin", "manual", "least-connections":
+	case "failover", "fastest", "round-robin", "manual", "least-connections", "weighted":
 	default:
 		return nil, errors.New("invalid selection mode")
 	}
@@ -110,6 +112,8 @@ func (s *Selector) selectID(snapshot pool.Snapshot) (string, error) {
 		return false
 	}
 	switch s.mode {
+	case "weighted":
+		return s.weighted(snapshot.Active)
 	case "least-connections":
 		sort.Strings(ids)
 		best := ids[0]
@@ -178,4 +182,76 @@ func (s *Selector) ManualPin() string {
 		return ""
 	}
 	return s.current
+}
+
+// weighted uses smooth weighted round robin. Unknown measurements are ineligible.
+func (s *Selector) weighted(members []pool.Member) (string, error) {
+	sort.Slice(members, func(i, j int) bool { return members[i].ID < members[j].ID })
+	var fastest time.Duration
+	for _, m := range members {
+		if m.Median > 0 && m.ProbeAttempts > 0 && m.ProbeSuccesses > 0 && m.ProbeSuccesses <= m.ProbeAttempts && (fastest == 0 || m.Median < fastest) {
+			fastest = m.Median
+		}
+	}
+	if fastest == 0 {
+		return "", ErrUnavailable
+	}
+	weights := make(map[string]int64, len(members))
+	var total int64
+	for _, m := range members {
+		if m.Median <= 0 || m.ProbeAttempts <= 0 || m.ProbeSuccesses <= 0 || m.ProbeSuccesses > m.ProbeAttempts {
+			continue
+		}
+		latency := int64(100 * float64(fastest) / float64(m.Median))
+		if latency < 10 {
+			latency = 10
+		}
+		reliability := int64(100 * m.ProbeSuccesses / m.ProbeAttempts)
+		if reliability < 1 {
+			reliability = 1
+		}
+		weight := latency * reliability
+		load := s.loads[m.ID]
+		if load >= uint64(weight) {
+			weight = 1
+		} else {
+			weight /= int64(load + 1)
+			if weight < 1 {
+				weight = 1
+			}
+		}
+		weights[m.ID] = weight
+		total += weight
+	}
+	if s.credits == nil {
+		s.credits = make(map[string]int64)
+	}
+	for id := range s.credits {
+		if _, ok := weights[id]; !ok {
+			delete(s.credits, id)
+		}
+	}
+	best := ""
+	var bestCredit int64
+	for _, m := range members {
+		w, ok := weights[m.ID]
+		if !ok {
+			continue
+		}
+		credit := s.credits[m.ID]
+		if credit > total {
+			credit = total
+		}
+		if credit < -total {
+			credit = -total
+		}
+		credit += w
+		s.credits[m.ID] = credit
+		if best == "" || credit > bestCredit {
+			best = m.ID
+			bestCredit = credit
+		}
+	}
+	s.credits[best] -= total
+	return best, nil
 }
