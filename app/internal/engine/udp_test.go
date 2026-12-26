@@ -744,3 +744,171 @@ func TestSOCKSUDPRelayReleasesPortOnIdleAndControlClose(t *testing.T) {
 		})
 	}
 }
+
+func TestUDPLeastConnectionsKeepsSessionsAndReleasesLoads(t *testing.T) {
+	a := startUDPProxyFixture(t)
+	b := startAdditionalUDPProxy(t, a.EchoAddress)
+	inputs := []source.Input{{Name: "a", Data: []byte("socks://" + a.SOCKSAddress)}, {Name: "b", Data: []byte("socks://" + b.SOCKSAddress)}}
+	nodes, err := source.Import(context.Background(), inputs, source.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "nodes")
+	if err = os.WriteFile(path, []byte("socks://"+a.SOCKSAddress+"\nsocks://"+b.SOCKSAddress), 0600); err != nil {
+		t.Fatal(err)
+	}
+	l, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := l.Addr().String()
+	l.Close()
+	cfg := &config.Config{Sources: []config.Source{{Name: "s", Path: path}}, HealthProfiles: []config.HealthProfile{{Name: "h", Rounds: 1, Successes: 1, Targets: []config.HealthTarget{{URL: "http://" + a.EchoAddress, Bytes: 2}}, UDP: &config.HealthUDPProbe{Address: a.EchoAddress, Request: "probe", Expected: "probe", TimeoutMS: 1000}}}, Pools: []config.Pool{{Name: "p", Sources: []string{"s"}, HealthProfile: "h", Strategy: "least-connections"}}, Policies: []config.Policy{{Name: "r"}}, Listeners: []config.Listener{{Name: "l", Type: "socks5", Listen: addr, Pool: "p", Policy: "r", UDP: true, UDPTimeoutSeconds: 1, AllowedSources: []string{"127.0.0.0/8"}}}}
+	events := make(chan string, 20)
+	rt, err := engine.StartPortableRuntime(context.Background(), cfg, engine.PortableOptions{OnSelected: func(_ routing.Decision, id string) { events <- id }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		snap, e := rt.Snapshot("p")
+		ready := 0
+		for _, m := range snap.Active {
+			if m.UDPAvailable {
+				ready++
+			}
+		}
+		if e == nil && ready == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("qualification %+v %v", snap, e)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	first, err := openUDPAssociation(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	if err = first.exchange(a.EchoAddress); err != nil {
+		t.Fatal(err)
+	}
+	id1 := <-events
+	second, err := openUDPAssociation(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	if err = second.exchange(a.EchoAddress); err != nil {
+		t.Fatal(err)
+	}
+	id2 := <-events
+	if id1 == id2 || (id1 != nodes[0].ID && id1 != nodes[1].ID) || (id2 != nodes[0].ID && id2 != nodes[1].ID) {
+		t.Fatalf("two concurrent exits: %q %q", id1, id2)
+	}
+	other, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	otherPort := other.LocalAddr().(*net.UDPAddr).Port
+	changed := []byte{0, 0, 0, 1, 127, 0, 0, 1, byte(otherPort >> 8), byte(otherPort), 'x'}
+	if _, err = first.udp.Write(changed); err != nil {
+		t.Fatal(err)
+	}
+	_ = other.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
+	if _, _, err = other.ReadFrom(make([]byte, 16)); err == nil {
+		t.Fatal("association escaped first destination")
+	}
+	beforeA, beforeB := a.Relayed.Load(), b.Relayed.Load()
+	if err = first.exchange(a.EchoAddress); err != nil {
+		t.Fatal(err)
+	}
+	if id1 == nodes[0].ID && (a.Relayed.Load() <= beforeA || b.Relayed.Load() != beforeB) {
+		t.Fatal("first session changed exit")
+	}
+	if id1 == nodes[1].ID && (b.Relayed.Load() <= beforeB || a.Relayed.Load() != beforeA) {
+		t.Fatal("first session changed exit")
+	}
+	first.Close()
+	// Keep the second lease active while waiting for the first control close to release its load.
+	deadline = time.Now().Add(time.Second)
+	for {
+		third, e := openUDPAssociation(addr)
+		if e != nil {
+			t.Fatal(e)
+		}
+		e = third.exchange(a.EchoAddress)
+		if e != nil {
+			third.Close()
+			t.Fatal(e)
+		}
+		id3 := <-events
+		third.Close()
+		if id3 == id1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("closed association load not released; selected %s", id3)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+type heldUDPAssociation struct {
+	control net.Conn
+	udp     *net.UDPConn
+}
+
+func openUDPAssociation(addr string) (*heldUDPAssociation, error) {
+	c, err := net.DialTimeout("tcp", addr, time.Second)
+	if err != nil {
+		return nil, err
+	}
+	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err = c.Write([]byte{5, 1, 0}); err != nil {
+		c.Close()
+		return nil, err
+	}
+	auth := make([]byte, 2)
+	if _, err = io.ReadFull(c, auth); err != nil || auth[1] != 0 {
+		c.Close()
+		return nil, fmt.Errorf("auth: %v", err)
+	}
+	if _, err = c.Write([]byte{5, 3, 0, 1, 0, 0, 0, 0, 0, 0}); err != nil {
+		c.Close()
+		return nil, err
+	}
+	reply := make([]byte, 10)
+	if _, err = io.ReadFull(c, reply); err != nil || reply[1] != 0 {
+		c.Close()
+		return nil, fmt.Errorf("associate: %v", err)
+	}
+	udp, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IP(reply[4:8]), Port: int(reply[8])<<8 | int(reply[9])})
+	if err != nil {
+		c.Close()
+		return nil, err
+	}
+	return &heldUDPAssociation{control: c, udp: udp}, nil
+}
+func (a *heldUDPAssociation) Close() { _ = a.control.Close(); _ = a.udp.Close() }
+func (a *heldUDPAssociation) exchange(target string) error {
+	_, port, _ := net.SplitHostPort(target)
+	nport, _ := strconv.Atoi(port)
+	packet := []byte{0, 0, 0, 1, 127, 0, 0, 1, byte(nport >> 8), byte(nport), 'o', 'k'}
+	_ = a.udp.SetDeadline(time.Now().Add(time.Second))
+	if _, err := a.udp.Write(packet); err != nil {
+		return err
+	}
+	b := make([]byte, 128)
+	n, err := a.udp.Read(b)
+	if err != nil {
+		return err
+	}
+	if n < 2 || string(b[n-2:n]) != "ok" {
+		return fmt.Errorf("unexpected UDP reply")
+	}
+	return nil
+}

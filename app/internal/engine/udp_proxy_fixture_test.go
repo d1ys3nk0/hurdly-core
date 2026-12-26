@@ -281,3 +281,24 @@ func TestUDPProxyFixture(t *testing.T) {
 		t.Fatalf("counters: %d %d", f.Associations.Load(), f.Relayed.Load())
 	}
 }
+
+// startAdditionalUDPProxy shares an existing controlled origin with a second exit.
+func startAdditionalUDPProxy(t *testing.T, origin string) *udpProxyFixture {
+	t.Helper()
+	proxy, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = proxy.Close() })
+	f := &udpProxyFixture{SOCKSAddress: proxy.Addr().String(), EchoAddress: origin}
+	go func() {
+		for {
+			c, e := proxy.Accept()
+			if e != nil {
+				return
+			}
+			go f.serve(c)
+		}
+	}()
+	return f
+}
