@@ -180,23 +180,38 @@ func TestStickyFailureExpiryAndConcurrency(t *testing.T) {
 		t.Fatal("expired capacity not cleaned", e)
 	}
 	var wg sync.WaitGroup
-	ids := make(chan string, 50)
+	type result struct {
+		id  string
+		err error
+	}
+	results := make(chan result, 50)
+	start := make(chan struct{})
+	ready := make(chan struct{}, 50)
 	for i := 0; i < 50; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			id, e := get(normal, flow)
-			if e == nil {
-				ids <- id
-			}
+			ready <- struct{}{}
+			<-start
+			id, err := get(normal, flow)
+			results <- result{id, err}
 		}()
 	}
+	for i := 0; i < 50; i++ {
+		<-ready
+	}
+	close(start)
 	wg.Wait()
-	close(ids)
-	for id := range ids {
-		if id != replacement {
-			t.Fatal("concurrent assignment changed")
+	close(results)
+	count := 0
+	for r := range results {
+		count++
+		if r.err != nil || r.id != replacement {
+			t.Fatalf("concurrent acquisition: id=%q err=%v", r.id, r.err)
 		}
+	}
+	if count != 50 {
+		t.Fatalf("got %d concurrent results, want 50", count)
 	}
 	// The same candidate batch may be shared, but removal and assignments are pool-local.
 	otherPool := new(pool.Pool)
