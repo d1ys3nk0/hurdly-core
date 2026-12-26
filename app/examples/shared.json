@@ -7,7 +7,7 @@
   ],
   "policies": [{"name": "desktop"}, {"name": "gateway"}],
   "listeners": [
-    {"name": "tun", "type": "tun", "pool": "desktop", "policy": "desktop", "udp": true},
-    {"name": "proxy", "type": "socks5", "listen": "127.0.0.1:1080", "pool": "gateway", "policy": "gateway", "udp": true}
+    {"name": "tun", "type": "tun", "tun_address": ["172.30.0.1/30"], "tun_routes": ["198.18.0.0/15"], "pool": "desktop", "policy": "desktop"},
+    {"name": "proxy", "type": "socks5", "listen": "127.0.0.1:1080", "pool": "gateway", "policy": "gateway", "allowed_sources": ["127.0.0.0/8"]}
   ]
 }

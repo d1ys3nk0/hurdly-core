@@ -4,7 +4,7 @@
   "pools": [{"name": "gateway", "sources": ["mounted"], "health_profile": "standard"}],
   "policies": [{"name": "gateway"}],
   "listeners": [
-    {"name": "http", "type": "http", "listen": "0.0.0.0:8080", "pool": "gateway", "policy": "gateway"},
-    {"name": "socks", "type": "socks5", "listen": "0.0.0.0:1080", "pool": "gateway", "policy": "gateway", "udp": true}
+    {"name": "http", "type": "http", "listen": "0.0.0.0:8080", "pool": "gateway", "policy": "gateway", "allowed_sources": ["127.0.0.0/8"]},
+    {"name": "socks", "type": "socks5", "listen": "0.0.0.0:1080", "pool": "gateway", "policy": "gateway", "allowed_sources": ["127.0.0.0/8"]}
   ]
 }

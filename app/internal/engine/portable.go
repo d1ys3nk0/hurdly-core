@@ -71,10 +71,66 @@ func (d *portableDispatcher) NewConnection(ctx context.Context, conn net.Conn, m
 	d.connections.NewConnection(ctx, target, conn, m, close)
 }
 
+// ValidatePortable checks settings required before activation without opening devices.
+func ValidatePortable(c *config.Config) error {
+	if _, err := routing.New(c); err != nil {
+		return err
+	}
+	for _, p := range c.Policies {
+		if p.Fallback == "direct" {
+			return errors.New("direct fallback is not supported by portable runtime yet")
+		}
+	}
+	seenTUN := false
+	for _, l := range c.Listeners {
+		if l.UDP {
+			return errors.New("UDP is not supported by portable runtime yet")
+		}
+		if l.Type == "tun" {
+			if seenTUN || l.Authentication || len(l.Users) > 0 || len(l.AllowedSources) > 0 || len(l.TUNAddress) == 0 || len(l.TUNRoutes) == 0 {
+				return errors.New("TUN requires one address and route configuration")
+			}
+			seenTUN = true
+			for _, p := range append(append([]string{}, l.TUNAddress...), l.TUNRoutes...) {
+				if _, err := netip.ParsePrefix(p); err != nil {
+					return errors.New("invalid TUN prefix")
+				}
+			}
+			continue
+		}
+		if l.Type != "http" && l.Type != "socks5" {
+			return errors.New("unsupported listener")
+		}
+		if l.Authentication && len(l.Users) == 0 {
+			return errors.New("authenticated listener requires users")
+		}
+		if !l.Authentication && len(l.AllowedSources) == 0 {
+			return errors.New("unauthenticated listener requires source restrictions")
+		}
+		for _, p := range l.AllowedSources {
+			if _, err := netip.ParsePrefix(p); err != nil {
+				return errors.New("invalid source restriction")
+			}
+		}
+		_, port, err := net.SplitHostPort(l.Listen)
+		if err != nil {
+			return errors.New("invalid listener")
+		}
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return errors.New("invalid listener")
+		}
+	}
+	return nil
+}
+
 // StartPortable starts a portable configuration. poolExits is a snapshot supplied by
 // a qualifying pool owner; missing pools fail closed. Values are sing-box outbound
 // options and are never inferred from unqualified source candidates.
 func StartPortable(ctx context.Context, c *config.Config, poolExits map[string]json.RawMessage) (*box.Box, error) {
+	if err := ValidatePortable(c); err != nil {
+		return nil, err
+	}
 	router, err := routing.New(c)
 	if err != nil {
 		return nil, err

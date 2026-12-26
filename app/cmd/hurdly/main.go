@@ -21,7 +21,11 @@ func main() {
 		return
 	}
 	if len(os.Args) == 3 && os.Args[1] == "check" {
-		if _, err := config.Load(os.Args[2]); err != nil {
+		c, err := config.Load(os.Args[2])
+		if err == nil {
+			err = engine.ValidatePortable(c)
+		}
+		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
@@ -49,9 +53,9 @@ func run(path string) error {
 	_ = json.Unmarshal(data, &fields)
 	var instance interface{ Close() error }
 	if _, portable := fields["listeners"]; portable {
-		c, err := config.Load(path)
-		if err != nil {
-			return err
+		c, loadErr := config.Load(path)
+		if loadErr != nil {
+			return loadErr
 		}
 		instance, err = engine.StartPortable(ctx, c, nil)
 	} else {

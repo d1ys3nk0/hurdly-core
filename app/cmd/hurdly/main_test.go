@@ -205,3 +205,32 @@ func TestPortableRunColdStart(t *testing.T) {
 		t.Fatalf("stop: %v: %s", err, stderr.String())
 	}
 }
+
+func TestCheckRejectsUnsupportedActivation(t *testing.T) {
+	binary := filepath.Join(t.TempDir(), "hurdly")
+	if out, err := exec.Command("go", "build", "-tags", "with_quic,with_utls", "-o", binary, ".").CombinedOutput(); err != nil {
+		t.Fatalf("build: %v: %s", err, out)
+	}
+	base := `{"sources":[{"name":"s","path":"nodes"}],"health_profiles":[{"name":"h","rounds":1,"successes":1}],"pools":[{"name":"p","sources":["s"],"health_profile":"h"}],"policies":[{"name":"r"}],"listeners":[{"name":"l","type":"http","listen":"127.0.0.1:8080","pool":"p","policy":"r","allowed_sources":["127.0.0.0/8"]}]}`
+	cases := map[string]string{"unrestricted": strings.Replace(base, `,"allowed_sources":["127.0.0.0/8"]`, "", 1), "missing users": strings.Replace(base, `"allowed_sources":["127.0.0.0/8"]`, `"authentication":true`, 1), "udp": strings.Replace(base, `"type":"http"`, `"type":"socks5","udp":true`, 1), "tun": strings.Replace(base, `"type":"http","listen":"127.0.0.1:8080"`, `"type":"tun"`, 1), "fallback": strings.Replace(base, `"name":"r"`, `"name":"r","kill_switch":false,"fallback":"direct"`, 1)}
+	for name, data := range cases {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.json")
+			if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+				t.Fatal(err)
+			}
+			for _, action := range []string{"check", "run"} {
+				cmd := exec.Command(binary, action, path)
+				if out, err := cmd.CombinedOutput(); err == nil {
+					t.Fatalf("%s accepted: %s", action, out)
+				}
+			}
+		})
+	}
+	for _, name := range []string{"shared.json", "gateway.json"} {
+		cmd := exec.Command(binary, "check", filepath.Join("..", "..", "examples", name))
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%s: %v %s", name, err, out)
+		}
+	}
+}
