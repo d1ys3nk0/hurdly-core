@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -462,6 +463,125 @@ func TestKillSwitchCapture(t *testing.T) {
 		}
 		checkNoDirect("pin-restored-marker")
 
+	})
+
+	t.Run("udp-policy-reload-ipv4", func(t *testing.T) {
+		fixture := startUDPProxyFixture(t)
+		path := filepath.Join(t.TempDir(), "nodes.json")
+		host, portString, e := net.SplitHostPort(fixture.SOCKSAddress)
+		if e != nil {
+			t.Fatal(e)
+		}
+		data := fmt.Sprintf(`{"outbounds":[{"type":"socks","server":%q,"server_port":%s}]}`, host, portString)
+		if e = os.WriteFile(path, []byte(data), 0600); e != nil {
+			t.Fatal(e)
+		}
+		l, e := net.Listen("tcp4", "127.0.0.1:0")
+		if e != nil {
+			t.Fatal(e)
+		}
+		addr := l.Addr().String()
+		l.Close()
+		cfg := &config.Config{Sources: []config.Source{{Name: "s", Path: path}}, HealthProfiles: []config.HealthProfile{{Name: "h", Rounds: 1, Successes: 1, Targets: []config.HealthTarget{{URL: "http://" + fixture.EchoAddress, Bytes: 2}}, UDP: &config.HealthUDPProbe{Address: fixture.EchoAddress, Request: "probe", Expected: "probe", TimeoutMS: 1000}}}, Pools: []config.Pool{{Name: "p", Sources: []string{"s"}, HealthProfile: "h"}}, Policies: []config.Policy{{Name: "p"}}, Listeners: []config.Listener{{Name: "l", Type: "socks5", Listen: addr, Pool: "p", Policy: "p", UDP: true, AllowedSources: []string{"127.0.0.0/8"}}}}
+		router, e := routing.NewDispatcher(cfg, filepath.Join(t.TempDir(), "rules"))
+		if e != nil {
+			t.Fatal(e)
+		}
+		rt, e := engine.StartPortableRuntime(context.Background(), cfg, engine.PortableOptions{Decider: router})
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer rt.Close()
+		until := time.Now().Add(5 * time.Second)
+		for {
+			s, e := rt.Snapshot("p")
+			if e == nil && len(s.Active) == 1 && s.Active[0].UDPAvailable {
+				break
+			}
+			if time.Now().After(until) {
+				t.Fatalf("UDP qualification: %+v %v", s, e)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		_, targetPort, e := net.SplitHostPort(fixture.EchoAddress)
+		if e != nil {
+			t.Fatal(e)
+		}
+		port, e := strconv.Atoi(targetPort)
+		if e != nil {
+			t.Fatal(e)
+		}
+		send := func(marker string, wantReply bool) {
+			t.Helper()
+			c, e := net.DialTimeout("tcp4", addr, time.Second)
+			if e != nil {
+				t.Fatal(e)
+			}
+			defer c.Close()
+			_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+			_, _ = c.Write([]byte{5, 1, 0})
+			reply := make([]byte, 2)
+			if _, e = io.ReadFull(c, reply); e != nil || reply[1] != 0 {
+				t.Fatalf("auth %v %v", reply, e)
+			}
+			_, _ = c.Write([]byte{5, 3, 0, 1, 0, 0, 0, 0, 0, 0})
+			response := make([]byte, 10)
+			if _, e = io.ReadFull(c, response); e != nil || response[1] != 0 {
+				t.Fatalf("associate %v %v", response, e)
+			}
+			relay := &net.UDPAddr{IP: net.IP(response[4:8]), Port: int(binary.BigEndian.Uint16(response[8:]))}
+			u, e := net.DialUDP("udp4", nil, relay)
+			if e != nil {
+				t.Fatal(e)
+			}
+			defer u.Close()
+			_ = u.SetDeadline(time.Now().Add(700 * time.Millisecond))
+			pkt := []byte{0, 0, 0, 1, 127, 0, 0, 1, byte(port >> 8), byte(port)}
+			pkt = append(pkt, marker...)
+			before := fixture.Relayed.Load()
+			if _, e = u.Write(pkt); e != nil {
+				t.Fatal(e)
+			}
+			buf := make([]byte, 1024)
+			n, e := u.Read(buf)
+			if wantReply {
+				if e != nil || !bytes.HasSuffix(buf[:n], []byte(marker)) || fixture.Relayed.Load() <= before {
+					t.Fatalf("proxy UDP reply %q: %v", buf[:n], e)
+				}
+			} else if e == nil {
+				t.Fatalf("blocked UDP replied %q", buf[:n])
+			}
+			timer := time.NewTimer(500 * time.Millisecond)
+			defer timer.Stop()
+			found := false
+			for {
+				select {
+				case p := <-packets:
+					if captureDestination(p, "ipv4", "udp", port, []byte(marker)) {
+						found = true
+					}
+				case <-timer.C:
+					if dropped.Load() != 0 {
+						t.Fatal("capture queue overflow")
+					}
+					if found != wantReply {
+						t.Fatalf("destination captured %v, want %v", found, wantReply)
+					}
+					return
+				}
+			}
+		}
+		send("udp-proxy-before-reload", true)
+		blocked := *cfg
+		blocked.Policies = []config.Policy{{Name: "p", DefaultAction: "block"}}
+		if e = router.Reload(&blocked); e != nil {
+			t.Fatal(e)
+		}
+		send("udp-block-after-reload", false)
+		if e = router.Reload(cfg); e != nil {
+			t.Fatal(e)
+		}
+		send("udp-proxy-after-reload", true)
 	})
 
 }
