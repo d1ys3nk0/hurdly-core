@@ -9,7 +9,11 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -200,6 +204,151 @@ func TestKillSwitchCapture(t *testing.T) {
 			}
 		}
 	}
+	t.Run("qualification-exhaustion-recovery-ipv4-tcp", func(t *testing.T) {
+		var unhealthy atomic.Bool
+		unhealthy.Store(true)
+		arrived := make(chan string, 4)
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			c, b, e := w.(http.Hijacker).Hijack()
+			if e != nil {
+				return
+			}
+			defer c.Close()
+			_, _ = fmt.Fprint(c, "HTTP/1.1 200 Connection Established\r\n\r\n")
+			line, e := b.ReadString('\n')
+			if e != nil {
+				return
+			}
+			if strings.HasPrefix(line, "GET ") {
+				for {
+					h, e := b.ReadString('\n')
+					if e != nil || h == "\r\n" {
+						break
+					}
+				}
+				status := "200 OK"
+				if unhealthy.Load() {
+					status = "503 Unavailable"
+				}
+				_, _ = fmt.Fprintf(c, "HTTP/1.1 %s\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx", status)
+				return
+			}
+			arrived <- line
+		}))
+		defer upstream.Close()
+		path := filepath.Join(t.TempDir(), "source")
+		if e := os.WriteFile(path, []byte(upstream.URL), 0600); e != nil {
+			t.Fatal(e)
+		}
+		dest, e := net.Listen("tcp4", "127.0.0.1:0")
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer dest.Close()
+		port := dest.Addr().(*net.TCPAddr).Port
+		probe, e := net.Listen("tcp4", "127.0.0.1:0")
+		if e != nil {
+			t.Fatal(e)
+		}
+		addr := probe.Addr().String()
+		probe.Close()
+		cfg := &config.Config{Sources: []config.Source{{Name: "s", Path: path}}, HealthProfiles: []config.HealthProfile{{Name: "h", Rounds: 1, Successes: 1, Targets: []config.HealthTarget{{URL: "http://fixture.test/health", Bytes: 1}}}}, Pools: []config.Pool{{Name: "p", Sources: []string{"s"}, HealthProfile: "h"}}, Policies: []config.Policy{{Name: "p"}}, Listeners: []config.Listener{{Name: "socks", Type: "socks5", Listen: addr, Pool: "p", Policy: "p", AllowedSources: []string{"127.0.0.0/8"}}}}
+		rt, e := engine.StartPortableRuntime(context.Background(), cfg, engine.PortableOptions{})
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer rt.Close()
+		wait := func(want int) {
+			t.Helper()
+			until := time.Now().Add(5 * time.Second)
+			for {
+				s, e := rt.Snapshot("p")
+				if e == nil && s.Complete && len(s.Active) == want {
+					return
+				}
+				if time.Now().After(until) {
+					t.Fatalf("pool did not reach %d active: %+v %v", want, s, e)
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		}
+		wait(0)
+		dial := func(marker string) error {
+			d, e := proxy.SOCKS5("tcp", addr, nil, &net.Dialer{Timeout: time.Second})
+			if e != nil {
+				return e
+			}
+			c, e := d.Dial("tcp", dest.Addr().String())
+			if e != nil {
+				return e
+			}
+			defer c.Close()
+			_, e = io.WriteString(c, marker+"\n")
+			return e
+		}
+		checkNoDirect := func(marker string) {
+			t.Helper()
+			timer := time.NewTimer(500 * time.Millisecond)
+			defer timer.Stop()
+			for {
+				select {
+				case p := <-packets:
+					if captureDestination(p, "ipv4", "tcp", port, []byte(marker)) {
+						t.Fatalf("direct payload observed: %s", marker)
+					}
+				case <-timer.C:
+					if dropped.Load() != 0 {
+						t.Fatal("capture queue overflow")
+					}
+					return
+				}
+			}
+		}
+		_ = dial("failed-qualification-marker")
+		checkNoDirect("failed-qualification-marker")
+		unhealthy.Store(false)
+		if e = rt.Resurvey(context.Background(), "p"); e != nil {
+			t.Fatal(e)
+		}
+		wait(1)
+		if e = dial("recovered-proxy-marker"); e != nil {
+			t.Fatal(e)
+		}
+		select {
+		case got := <-arrived:
+			if got != "recovered-proxy-marker\n" {
+				t.Fatalf("upstream got %q", got)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("recovered proxy did not receive marker")
+		}
+		checkNoDirect("recovered-proxy-marker")
+		unhealthy.Store(true)
+		if e = rt.Resurvey(context.Background(), "p"); e != nil {
+			t.Fatal(e)
+		}
+		wait(0)
+		_ = dial("exhaustion-marker")
+		checkNoDirect("exhaustion-marker")
+		unhealthy.Store(false)
+		if e = rt.Resurvey(context.Background(), "p"); e != nil {
+			t.Fatal(e)
+		}
+		wait(1)
+		if e = dial("second-recovery-marker"); e != nil {
+			t.Fatal(e)
+		}
+		select {
+		case got := <-arrived:
+			if got != "second-recovery-marker\n" {
+				t.Fatalf("upstream got %q", got)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("second recovery did not reach proxy")
+		}
+		checkNoDirect("second-recovery-marker")
+	})
+
 }
 
 // Ethernet header followed by an unfragmented IPv4 or IPv6 TCP/UDP packet.
