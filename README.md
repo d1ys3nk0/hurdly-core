@@ -1,12 +1,12 @@
 # Hurdly
 
-Hurdly is an independent proxy gateway and VPN project. The initial scaffold contains a version command; gateway and VPN functionality are not implemented yet.
+Hurdly is an independent proxy gateway and VPN project. The current entrypoint runs an embedded sing-box engine using a sing-box JSON configuration. Hurdly policy and gateway management are not implemented yet.
 
 ## Build and test
 
-Install Go 1.26 or later and [Task](https://taskfile.dev/). The module lives in `app/` and has no Apple assets or external dependencies. From the repository root, run `task check`. To work in the application independently, run `task check` from `app/`. The resulting executable is `app/bin/hurdly`; run `app/bin/hurdly version` to inspect its version.
+Install Go 1.26 or later and [Task](https://taskfile.dev/). The module lives in `app/` and has no Apple assets. From the repository root, run `task check`. To work in the application independently, run `task check` from `app/`. The resulting executable is `app/bin/hurdly`; run `app/bin/hurdly version` to inspect its version, or `app/bin/hurdly run config.json` to run a sing-box configuration in the foreground. Stop it with SIGINT or SIGTERM. This temporary engine entrypoint accepts the pinned engine’s configuration format; Hurdly’s own configuration is planned separately.
 
-The Go 1.26 module floor is a conservative supported baseline for this scaffold, selected independently of the installed Go 1.27.5 toolchain. Future engine dependencies may require revisiting it.
+The Go 1.26 module floor is a conservative supported baseline for this scaffold, selected independently of the installed Go 1.27.5 toolchain. The pinned engine also requires Go 1.26.
 
 ## Identity and releases
 
@@ -17,3 +17,9 @@ Releases use a single canonical `vMAJOR.MINOR.PATCH` version across components. 
 ## License and dependencies
 
 Hurdly is licensed under the GNU General Public License, version 3. See [LICENSE](LICENSE), reproduced from the [GNU GPL v3 text](https://www.gnu.org/licenses/gpl-3.0.txt). No SBM material is reused. Before adding an engine or other dependency, review its license, attribution, source distribution obligations, and branding restrictions for compatibility with GPLv3 and Hurdly's distribution. Do not imply affiliation with another project.
+
+## Embedded engine build
+
+Hurdly embeds [sing-box v1.14.11](https://github.com/SagerNet/sing-box/tree/v1.14.11), copyright 2022 nekohasekai, licensed GPL-3.0-or-later. Hurdly is not affiliated with sing-box. Its source and license are available at that link. The module versions and checksums are recorded in `app/go.mod` and `app/go.sum`. Distributors must provide the corresponding source, applicable third-party notices and build instructions with binaries under the relevant licenses, including GPLv3.
+
+Build with `go build -tags with_quic,with_utls ./cmd/hurdly` from `app/`, or use `task build` there. The tags include Hysteria2 (QUIC) and Reality/uTLS; TUN, HTTP, SOCKS and VLESS are registered by the engine. A build without these tags lacks the corresponding features. Opening a TUN device requires appropriate platform permissions; the core does not configure the host.

@@ -1,8 +1,13 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
+	"os/signal"
+	"syscall"
+
+	"github.com/d1ys3nk0/hurdly/app/internal/engine"
 )
 
 // version is set by release builds.
@@ -13,6 +18,27 @@ func main() {
 		fmt.Println(version)
 		return
 	}
-	fmt.Fprintln(os.Stderr, "usage: hurdly version")
-	os.Exit(2)
+	if len(os.Args) != 3 || os.Args[1] != "run" {
+		fmt.Fprintln(os.Stderr, "usage: hurdly version | hurdly run CONFIG.json")
+		os.Exit(2)
+	}
+	if err := run(os.Args[2]); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+
+func run(path string) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("read configuration: %w", err)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	instance, err := engine.Start(ctx, data)
+	if err != nil {
+		return err
+	}
+	<-ctx.Done()
+	return instance.Close()
 }

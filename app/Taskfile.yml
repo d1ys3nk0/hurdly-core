@@ -6,11 +6,11 @@ tasks:
   build:
     desc: Build the Hurdly command
     cmds:
-      - go build -o bin/hurdly ./cmd/hurdly
+      - go build -tags with_quic,with_utls -o bin/hurdly ./cmd/hurdly
   test:
     desc: Run application tests
     cmds:
-      - go test ./...
+      - go test -tags with_quic,with_utls ./...
   check:
     desc: Build and test the application
     cmds:
