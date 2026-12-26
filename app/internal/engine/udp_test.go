@@ -661,3 +661,86 @@ func TestStrictStickyUDPDoesNotEscapeTCPOnlyAssignment(t *testing.T) {
 		t.Fatal("strict affinity reassigned TCP-only key to UDP exit")
 	}
 }
+
+func TestSOCKSUDPRelayReleasesPortOnIdleAndControlClose(t *testing.T) {
+	for _, reason := range []string{"idle", "control"} {
+		t.Run(reason, func(t *testing.T) {
+			dest, err := net.ListenPacket("udp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer dest.Close()
+			go func() {
+				b := make([]byte, 128)
+				n, a, e := dest.ReadFrom(b)
+				if e == nil {
+					_, _ = dest.WriteTo(b[:n], a)
+				}
+			}()
+			reserved, err := net.ListenPacket("udp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			port := reserved.LocalAddr().(*net.UDPAddr).Port
+			reserved.Close()
+			l, err := net.Listen("tcp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			addr := l.Addr().String()
+			l.Close()
+			cfg := &config.Config{Policies: []config.Policy{{Name: "r", DefaultAction: "direct"}}, Listeners: []config.Listener{{Name: "l", Type: "socks5", Listen: addr, Pool: "p", Policy: "r", UDP: true, UDPTimeoutSeconds: 1, UDPRelay: &config.UDPRelay{PortStart: port, PortEnd: port, AdvertiseAddress: "127.0.0.1"}, AllowedSources: []string{"127.0.0.0/8"}}}}
+			instance, err := engine.StartPortable(context.Background(), cfg, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer instance.Close()
+			control, err := net.DialTimeout("tcp", addr, time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer control.Close()
+			_ = control.SetDeadline(time.Now().Add(4 * time.Second))
+			_, _ = control.Write([]byte{5, 1, 0})
+			auth := make([]byte, 2)
+			if _, err = io.ReadFull(control, auth); err != nil || auth[1] != 0 {
+				t.Fatalf("auth %v %v", auth, err)
+			}
+			_, _ = control.Write([]byte{5, 3, 0, 1, 0, 0, 0, 0, 0, 0})
+			reply := make([]byte, 10)
+			if _, err = io.ReadFull(control, reply); err != nil || reply[1] != 0 {
+				t.Fatalf("associate %v %v", reply, err)
+			}
+			udp, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer udp.Close()
+			_ = udp.SetDeadline(time.Now().Add(time.Second))
+			target := dest.LocalAddr().(*net.UDPAddr)
+			packet := []byte{0, 0, 0, 1, 127, 0, 0, 1, byte(target.Port >> 8), byte(target.Port), 'o', 'k'}
+			if _, err = udp.Write(packet); err != nil {
+				t.Fatal(err)
+			}
+			b := make([]byte, 128)
+			if _, err = udp.Read(b); err != nil {
+				t.Fatal(err)
+			}
+			if reason == "control" {
+				control.Close()
+			}
+			deadline := time.Now().Add(3 * time.Second)
+			for {
+				probe, e := net.ListenPacket("udp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+				if e == nil {
+					probe.Close()
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("relay port not released after %s: %v", reason, e)
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		})
+	}
+}

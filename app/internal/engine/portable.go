@@ -326,7 +326,11 @@ func startPortable(ctx context.Context, c *config.Config, poolExits map[string]j
 				}
 			}
 			hasTUN = true
-			inbounds = append(inbounds, map[string]any{"type": "tun", "tag": l.Name, "address": l.TUNAddress, "auto_route": true, "route_address": l.TUNRoutes})
+			tun := map[string]any{"type": "tun", "tag": l.Name, "address": l.TUNAddress, "auto_route": true, "route_address": l.TUNRoutes}
+			if l.UDPTimeoutSeconds > 0 {
+				tun["udp_timeout"] = l.UDPTimeoutSeconds
+			}
+			inbounds = append(inbounds, tun)
 			continue
 		}
 		if l.Type != "http" && l.Type != "socks5" {
@@ -361,6 +365,9 @@ func startPortable(ctx context.Context, c *config.Config, poolExits map[string]j
 			}
 		}
 		in := map[string]any{"type": kind, "tag": l.Name, "listen": host, "listen_port": n}
+		if l.UDPTimeoutSeconds > 0 {
+			in["udp_timeout"] = l.UDPTimeoutSeconds
+		}
 		if l.UDPRelay != nil {
 			in["relay_port_start"] = l.UDPRelay.PortStart
 			in["relay_port_end"] = l.UDPRelay.PortEnd

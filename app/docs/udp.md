@@ -27,4 +27,4 @@ A SOCKS5 UDP association is bound to the destination of its first datagram. Data
 
 The range may contain at most 256 ports. The advertised address must be a unicast IP in the listener's address family. Publish the same UDP port range on the host and container and choose an address clients can reach. Each active association needs a separate port. A local loopback relay has been exercised; Docker port publication has not yet been verified.
 
-The current implementation uses the embedded engine's session idle timeout. Planned member draining and a configurable timeout are not yet complete.
+Set `udp_timeout_seconds` on an enabled SOCKS5 or TUN listener to choose an idle timeout from 1 to 3600 seconds. Omit it or set it to zero to use the embedded engine's default. Planned member draining is not yet complete.

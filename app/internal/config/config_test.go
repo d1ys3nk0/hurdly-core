@@ -172,3 +172,20 @@ func TestUDPRelayValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestUDPTimeoutValidation(t *testing.T) {
+	for _, tc := range []struct {
+		kind    string
+		udp     bool
+		timeout int
+		valid   bool
+	}{
+		{"socks5", true, 1, true}, {"tun", true, 3600, true}, {"socks5", true, 0, true},
+		{"socks5", false, 1, false}, {"http", true, 1, false}, {"tun", true, -1, false}, {"tun", true, 3601, false},
+	} {
+		l := config.Listener{Type: tc.kind, UDP: tc.udp, UDPTimeoutSeconds: tc.timeout}
+		if err := l.ValidateUDPRelay(); (err == nil) != tc.valid {
+			t.Fatalf("%+v: %v", tc, err)
+		}
+	}
+}

@@ -116,6 +116,9 @@ type UDPRelay struct {
 
 // ValidateUDPRelay validates the optional bounded SOCKS relay publication.
 func (l Listener) ValidateUDPRelay() error {
+	if l.UDPTimeoutSeconds < 0 || l.UDPTimeoutSeconds > 3600 || (l.UDPTimeoutSeconds > 0 && (!l.UDP || (l.Type != "socks5" && l.Type != "tun"))) {
+		return errors.New("invalid UDP timeout")
+	}
 	if l.UDPRelay == nil {
 		return nil
 	}
@@ -129,18 +132,19 @@ func (l Listener) ValidateUDPRelay() error {
 }
 
 type Listener struct {
-	Name           string    `json:"name"`
-	Type           string    `json:"type"`
-	Listen         string    `json:"listen"`
-	Pool           string    `json:"pool"`
-	Policy         string    `json:"policy"`
-	Authentication bool      `json:"authentication,omitempty"`
-	UDP            bool      `json:"udp,omitempty"`
-	UDPRelay       *UDPRelay `json:"udp_relay,omitempty"`
-	Users          []User    `json:"users,omitempty"`
-	AllowedSources []string  `json:"allowed_sources,omitempty"`
-	TUNAddress     []string  `json:"tun_address,omitempty"`
-	TUNRoutes      []string  `json:"tun_routes,omitempty"`
+	Name              string    `json:"name"`
+	Type              string    `json:"type"`
+	Listen            string    `json:"listen"`
+	Pool              string    `json:"pool"`
+	Policy            string    `json:"policy"`
+	Authentication    bool      `json:"authentication,omitempty"`
+	UDP               bool      `json:"udp,omitempty"`
+	UDPRelay          *UDPRelay `json:"udp_relay,omitempty"`
+	UDPTimeoutSeconds int       `json:"udp_timeout_seconds,omitempty"`
+	Users             []User    `json:"users,omitempty"`
+	AllowedSources    []string  `json:"allowed_sources,omitempty"`
+	TUNAddress        []string  `json:"tun_address,omitempty"`
+	TUNRoutes         []string  `json:"tun_routes,omitempty"`
 }
 type Config struct {
 	Sources        []Source        `json:"sources"`
