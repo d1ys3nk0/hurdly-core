@@ -3,6 +3,7 @@ package sourcestate
 import (
 	"context"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -221,5 +222,70 @@ func TestInterruptedTemporaryWriteIsIgnored(t *testing.T) {
 	restored, err := Open(path, in, source.Options{})
 	if err != nil || len(restored.Snapshot()) != 1 {
 		t.Fatal("interrupted write damaged previous state")
+	}
+}
+
+func TestPartialWriteFailureRetainsSnapshot(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	in := []source.Input{{Name: "one", Data: []byte("socks://first.invalid:1080")}}
+	path := filepath.Join(dir, "cache")
+	m, err := Open(path, in, source.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	id := m.Snapshot()[0].ID
+	m.writeState = func(f *os.File, b []byte) error {
+		if _, err := f.Write(b[:len(b)/2]); err != nil {
+			return err
+		}
+		return errors.New("interrupted")
+	}
+	if m.Refresh(context.Background()) == nil {
+		t.Fatal("partial write accepted")
+	}
+	if m.Snapshot()[0].ID != id {
+		t.Fatal("memory changed")
+	}
+	m.Close()
+	restored, err := Open(path, in, source.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restored.Close()
+	if len(restored.Snapshot()) != 1 || restored.Snapshot()[0].ID != id {
+		t.Fatal("prior snapshot lost")
+	}
+}
+
+func TestDirectorySyncFailureRetainsPublishedState(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	in := []source.Input{{Name: "one", Data: []byte("socks://first.invalid:1080")}}
+	path := filepath.Join(dir, "cache")
+	m, err := Open(path, in, source.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.syncDir = func(string) error { return errors.New("sync failure") }
+	if !errors.Is(m.Refresh(context.Background()), ErrDurability) {
+		t.Fatal("missing durability error")
+	}
+	id := m.Snapshot()[0].ID
+	m.Close()
+	restored, err := Open(path, in, source.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restored.Close()
+	if len(restored.Snapshot()) != 1 || restored.Snapshot()[0].ID != id {
+		t.Fatal("disk and memory disagree")
 	}
 }

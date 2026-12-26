@@ -21,6 +21,9 @@ import (
 
 const maxStateBytes = 16 << 20
 
+// ErrDurability reports that publication succeeded but directory synchronization failed.
+var ErrDurability = errors.New("source state published but durability uncertain")
+
 var errState = errors.New("source state unavailable")
 
 type record struct {
@@ -35,6 +38,8 @@ type Manager struct {
 	mu             sync.Mutex
 	lock           *os.File
 	closed         bool
+	writeState     func(*os.File, []byte) error
+	syncDir        func(string) error
 	path, identity string
 	inputs         []source.Input
 	opts           source.Options
@@ -161,7 +166,11 @@ func (m *Manager) Refresh(ctx context.Context) error {
 	name := f.Name()
 	defer os.Remove(name)
 	if err = f.Chmod(0600); err == nil {
-		_, err = f.Write(data)
+		if m.writeState != nil {
+			err = m.writeState(f, data)
+		} else {
+			_, err = f.Write(data)
+		}
 	}
 	if err == nil {
 		err = f.Sync()
@@ -177,6 +186,13 @@ func (m *Manager) Refresh(ctx context.Context) error {
 		return errState
 	}
 	m.candidates = clone(nodes)
+	sync := m.syncDir
+	if sync == nil {
+		sync = syncDirectory
+	}
+	if sync(dir) != nil {
+		return ErrDurability
+	}
 	return nil
 }
 
