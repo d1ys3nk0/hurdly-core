@@ -161,7 +161,7 @@ func (r *PortableRuntime) prepareCandidates(ctx context.Context, c *config.Confi
 		return
 	}
 	generationCtx, cancel := context.WithCancel(ctx)
-	generation := newFlowGeneration(batch.Close)
+	generation := newCandidateFlowGeneration(batch.Close, prepared)
 	r.mu.Lock()
 	r.generationCancel = cancel
 	r.batch = batch

@@ -103,7 +103,7 @@ func (r *PortableRuntime) RefreshSources(ctx context.Context) error {
 	if operation.Err() != nil {
 		return operation.Err()
 	}
-	next := newFlowGeneration(batch.Close)
+	next := newCandidateFlowGeneration(batch.Close, prepared)
 	r.mu.Lock()
 	if r.closing {
 		r.mu.Unlock()
@@ -122,18 +122,20 @@ func (r *PortableRuntime) RefreshSources(ctx context.Context) error {
 			return errors.New("selection state incompatible")
 		}
 	}
-	oldPools, oldCancel := r.pools, r.generationCancel
+	oldCancel := r.generationCancel
+	var retirementDeadline time.Time
 	if oldGeneration != nil {
 		oldGeneration.Seal()
+		retirementDeadline = time.Now().Add(r.drainTimeout)
+	}
+	if oldCancel != nil {
+		oldCancel()
 	}
 	r.registry.values, r.registry.generation = selectors, next
 	r.pools, r.batch, r.generationCancel = prepared, batch, generationCancel
 	r.registry.mu.Unlock()
 	r.mu.Unlock()
 	published = true
-	if oldCancel != nil {
-		oldCancel()
-	}
 	for _, p := range prepared {
 		p.recoveryDone = make(chan struct{})
 		r.recoveries.Add(1)
@@ -147,16 +149,24 @@ func (r *PortableRuntime) RefreshSources(ctx context.Context) error {
 		r.retirements.Add(1)
 		go func() {
 			defer r.retirements.Done()
-			for _, p := range oldPools {
-				if p.recoveryDone != nil {
-					<-p.recoveryDone
-				}
-				p.pool.CloseUDP()
-			}
-			deadline, cancel := context.WithTimeout(r.runtimeCtx, r.drainTimeout)
+			deadline, cancel := context.WithDeadline(r.runtimeCtx, retirementDeadline)
 			defer cancel()
 			_ = oldGeneration.Retire(deadline)
 		}()
 	}
 	return nil
+}
+
+// newCandidateFlowGeneration keeps route resources alive until cancelled
+// recovery controllers and UDP probes have stopped, independently of flow abort.
+func newCandidateFlowGeneration(closeBatch func() error, pools map[string]*runtimePool) *flowGeneration {
+	return newFlowGeneration(func() error {
+		for _, p := range pools {
+			if p.recoveryDone != nil {
+				<-p.recoveryDone
+			}
+			p.pool.CloseUDP()
+		}
+		return closeBatch()
+	})
 }

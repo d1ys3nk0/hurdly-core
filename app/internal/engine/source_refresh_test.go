@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/d1ys3nk0/hurdly/app/internal/config"
+	"github.com/d1ys3nk0/hurdly/app/internal/pool"
 	"github.com/d1ys3nk0/hurdly/app/internal/routing"
 	"github.com/d1ys3nk0/hurdly/app/internal/source"
 )
@@ -403,5 +404,48 @@ func TestCloseUnblocksRefreshWaitingForInitialSurvey(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("refresh did not stop")
+	}
+}
+
+func TestRetirementDeadlineDoesNotWaitForRecovery(t *testing.T) {
+	controllerDone := make(chan struct{})
+	aborted := make(chan struct{})
+	batchClosed := make(chan struct{})
+	generation := newCandidateFlowGeneration(func() error { close(batchClosed); return nil }, map[string]*runtimePool{"p": {recoveryDone: controllerDone, pool: new(pool.Pool)}})
+	release, ok := generation.Acquire(func() { close(aborted) })
+	if !ok {
+		t.Fatal("flow acquisition")
+	}
+	defer release()
+	generation.Seal()
+	deadline, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	done := make(chan struct{})
+	go func() { _ = generation.Retire(deadline); close(done) }()
+	select {
+	case <-aborted:
+		t.Fatal("flow aborted before deadline")
+	case <-time.After(20 * time.Millisecond):
+	}
+	select {
+	case <-aborted:
+	case <-time.After(time.Second):
+		t.Fatal("controller delayed flow abort")
+	}
+	select {
+	case <-batchClosed:
+		t.Fatal("batch closed under running controller")
+	default:
+	}
+	close(controllerDone)
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("retirement did not join")
+	}
+	select {
+	case <-batchClosed:
+	default:
+		t.Fatal("batch was not closed")
 	}
 }
