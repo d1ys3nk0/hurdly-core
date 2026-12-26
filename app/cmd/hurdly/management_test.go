@@ -550,6 +550,13 @@ func TestReloadRevokesOnlyEstablishedDirectFallback(t *testing.T) {
 		t.Fatalf("fallback survived enabled reload: %q", got)
 	case <-time.After(300 * time.Millisecond):
 	}
+	_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+	var one [1]byte
+	if _, err := conn.Read(one[:]); err == nil {
+		t.Fatal("fallback connection remained open after reload")
+	} else if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
+		t.Fatal("fallback connection did not close after reload")
+	}
 }
 
 func TestStatusEffectiveFallbackByInbound(t *testing.T) {
