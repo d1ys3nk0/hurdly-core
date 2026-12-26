@@ -136,17 +136,13 @@ func WriteStatus(path string, s Snapshot) error {
 }
 func ReadStatus(path string, now time.Time, maxAge time.Duration) (Snapshot, State) {
 	var s Snapshot
-	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || info.Size() > 4096 {
-		return s, Absent
-	}
-	f, err := os.Open(path)
+	f, err := openStatus(path)
 	if err != nil {
 		return s, Absent
 	}
 	defer f.Close()
-	opened, err := f.Stat()
-	if err != nil || !opened.Mode().IsRegular() || opened.Mode().Perm()&0077 != 0 || !os.SameFile(info, opened) {
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || info.Size() > 4096 {
 		return s, Absent
 	}
 	data, err := io.ReadAll(io.LimitReader(f, 4097))
