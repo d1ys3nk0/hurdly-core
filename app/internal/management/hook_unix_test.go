@@ -16,7 +16,8 @@ func TestHookCancellationStopsChild(t *testing.T) {
 	dir := t.TempDir()
 	script := filepath.Join(dir, "hook")
 	marker := filepath.Join(dir, "child-ran")
-	content := "#!/bin/sh\n(/bin/sleep 2; /bin/echo bad > " + marker + ") &\nwait\n"
+	started := filepath.Join(dir, "child-started")
+	content := "#!/bin/sh\n(/bin/echo yes > " + started + "; /bin/sleep 2; /bin/echo bad > " + marker + ") &\nwait\n"
 	if err := os.WriteFile(script, []byte(content), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -27,6 +28,9 @@ func TestHookCancellationStopsChild(t *testing.T) {
 	}
 	if time.Since(start) > 3*time.Second {
 		t.Fatal("cancellation was not bounded")
+	}
+	if _, err := os.Stat(started); err != nil {
+		t.Fatal("child did not start", err)
 	}
 	time.Sleep(1500 * time.Millisecond)
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
