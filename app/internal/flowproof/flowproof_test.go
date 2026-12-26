@@ -47,6 +47,8 @@ func (d *dispatcher) NewConnection(ctx context.Context, conn net.Conn, m adapter
 	exit := "exit-a"
 	if m.User == "bob" {
 		exit = "exit-b"
+	} else if m.User == "carol" {
+		exit = "exit-c"
 	}
 	d.events <- event{metadata: m, exit: exit}
 	target, ok := d.out.Outbound(exit)
@@ -140,7 +142,8 @@ func TestConcurrentHTTPFlows(t *testing.T) {
 	ah, ap, _ := net.SplitHostPort(a)
 	bh, bp, _ := net.SplitHostPort(b)
 	listen := port(t)
-	cfg := fmt.Sprintf(`{"log":{"disabled":true},"inbounds":[{"type":"http","tag":"http-in","listen":"127.0.0.1","listen_port":%d,"users":[{"username":"alice","password":"pw"},{"username":"bob","password":"pw"}]}],"outbounds":[{"type":"proof","tag":"dispatch"},{"type":"http","tag":"exit-a","server":%q,"server_port":%s},{"type":"http","tag":"exit-b","server":%q,"server_port":%s}]}`, listen, ah, ap, bh, bp)
+	missing := port(t)
+	cfg := fmt.Sprintf(`{"log":{"disabled":true},"inbounds":[{"type":"http","tag":"http-in","listen":"127.0.0.1","listen_port":%d,"users":[{"username":"alice","password":"pw"},{"username":"bob","password":"pw"},{"username":"carol","password":"pw"}]}],"outbounds":[{"type":"proof","tag":"dispatch"},{"type":"http","tag":"exit-a","server":%q,"server_port":%s},{"type":"http","tag":"exit-b","server":%q,"server_port":%s},{"type":"http","tag":"exit-c","server":"127.0.0.1","server_port":%d}]}`, listen, ah, ap, bh, bp, missing)
 	events := make(chan event, 16)
 	registry := include.OutboundRegistry()
 	outbound.Register[struct{}](registry, "proof", func(ctx context.Context, _ adapter.Router, _ log.ContextLogger, tag string, _ struct{}) (adapter.Outbound, error) {
@@ -177,6 +180,19 @@ func TestConcurrentHTTPFlows(t *testing.T) {
 	if e1.metadata.User != "alice" || e2.metadata.User != "bob" || e1.exit != "exit-a" || e2.exit != "exit-b" {
 		t.Fatalf("wrong assignments: %+v %+v", e1, e2)
 	}
+	// A failed upstream dial must still invoke the per-flow completion callback.
+	failed, err := net.DialTimeout("tcp", addr, 3*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer failed.Close()
+	fmt.Fprintf(failed, "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\nProxy-Authorization: Basic %s\r\n\r\n", base64.StdEncoding.EncodeToString([]byte("carol:pw")))
+	opened := next(t, events)
+	closed := next(t, events)
+	if opened.metadata.User != "carol" || opened.exit != "exit-c" || opened.closed || !closed.closed || closed.err == nil {
+		t.Fatalf("failed dial events: %+v %+v", opened, closed)
+	}
+	exchange(t, c1, "a")
 	c1.Close()
 	c2.Close()
 	for range 2 {
