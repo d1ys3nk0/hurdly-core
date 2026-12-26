@@ -39,7 +39,18 @@ func (m *managedRuntime) Decide(inbound, destination string) routing.Decision {
 func (m *managedRuntime) Snapshot(context.Context) (management.Snapshot, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	s := management.Snapshot{Running: true}
+	s := management.Snapshot{Running: true, SourceFailures: m.runtime.SourceFailures()}
+	for _, p := range m.cfg.Policies {
+		action := p.DefaultAction
+		if action == "" {
+			action = "proxy"
+		}
+		fallback := p.Fallback
+		if fallback == "" {
+			fallback = "block"
+		}
+		s.Policies = append(s.Policies, management.Policy{Name: p.Name, DefaultAction: action, KillSwitch: p.KillSwitchEnabled(), Fallback: fallback})
+	}
 	for _, p := range m.cfg.Pools {
 		state, err := m.runtime.Snapshot(p.Name)
 		if err != nil {
@@ -71,7 +82,7 @@ func (m *managedRuntime) Resurvey(ctx context.Context, p string) error {
 }
 func (m *managedRuntime) Diagnose(_ context.Context, r management.DiagnosticRequest) (management.Diagnostic, error) {
 	d := m.Decide(r.Inbound, r.Destination)
-	return management.Diagnostic{Route: d.Action, Reason: d.Rule}, nil
+	return management.Diagnostic{Route: d.Action, Reason: d.Rule, ObservedExit: "unknown"}, nil
 }
 func (m *managedRuntime) Reload(context.Context) error {
 	next, err := config.Load(m.path)

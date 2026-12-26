@@ -29,10 +29,18 @@ type Server struct {
 	Pool      string `json:"pool"`
 	Available bool   `json:"available"`
 }
+type Policy struct {
+	Name          string `json:"name"`
+	DefaultAction string `json:"default_action"`
+	KillSwitch    bool   `json:"kill_switch"`
+	Fallback      string `json:"fallback"`
+}
 type Snapshot struct {
-	Running bool     `json:"running"`
-	Pools   []Pool   `json:"pools"`
-	Servers []Server `json:"servers"`
+	SourceFailures int      `json:"source_failures"`
+	Policies       []Policy `json:"policies"`
+	Running        bool     `json:"running"`
+	Pools          []Pool   `json:"pools"`
+	Servers        []Server `json:"servers"`
 }
 type Selection struct {
 	Pool   string `json:"pool"`
@@ -43,8 +51,9 @@ type DiagnosticRequest struct {
 	Destination string `json:"destination"`
 }
 type Diagnostic struct {
-	Route  string `json:"route"`
-	Reason string `json:"reason"`
+	ObservedExit string `json:"observed_exit"`
+	Route        string `json:"route"`
+	Reason       string `json:"reason"`
 }
 
 // Backend supplies only public, redacted state. Implementations must not return secrets in fields.

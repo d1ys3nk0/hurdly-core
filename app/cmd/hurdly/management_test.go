@@ -95,7 +95,7 @@ func TestManagedRuntimeReloadAndControls(t *testing.T) {
 		}
 		return b
 	}
-	if !strings.Contains(diagnose(), `"route":"direct"`) {
+	if initial := diagnose(); !strings.Contains(initial, `"route":"direct"`) || !strings.Contains(initial, `"observed_exit":"unknown"`) {
 		t.Fatal("initial route")
 	}
 	write("{")
@@ -112,7 +112,7 @@ func TestManagedRuntimeReloadAndControls(t *testing.T) {
 	if !strings.Contains(diagnose(), `"route":"block"`) {
 		t.Fatal("valid reload not applied")
 	}
-	if code, b := request("GET", "/v1/status", ""); code != 200 || !strings.Contains(b, `"name":"p"`) {
+	if code, b := request("GET", "/v1/status", ""); code != 200 || !strings.Contains(b, `"name":"p"`) || !strings.Contains(b, `"source_failures":1`) || !strings.Contains(b, `"default_action":"block"`) || !strings.Contains(b, `"kill_switch":true`) {
 		t.Fatal(code, b)
 	}
 	stop()
