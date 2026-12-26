@@ -1,0 +1,9 @@
+# Local management
+
+The portable runtime can expose an authenticated version 1 HTTP API on a loopback IP. Set `HURDLY_CONTROL_TOKEN_FILE` to a private regular file containing a token of at least 32 characters. The file must have no group or other permissions. Set `HURDLY_CONTROL_ADDRESS` to a literal loopback IP and port if the default `127.0.0.1:8765` is unsuitable. The same settings are required by the CLI and the running process. Keep the token file private; the token is not a command argument.
+
+Run `hurdly run CONFIG.json` with those settings to enable the API. Without the token-file setting the portable runtime runs without management. `hurdly status`, `pools`, and `servers` return a JSON snapshot. `hurdly select POOL SERVER`, `resurvey POOL`, `diagnose INBOUND DESTINATION`, `reload`, and `events` call the corresponding controls. Selection requires a manual pool and a freshly verified member. Diagnostics report the policy decision, not a proven outbound transfer. Events begin with a fresh snapshot; subsequent sequenced updates signal clients to fetch status again. Slow or excess subscribers are disconnected or rejected and can reconnect for a new snapshot.
+
+Reload accepts policy changes only. Invalid configurations or changes to other resources fail without replacing the active policy. Source import failures and incomplete pool qualification remain visible through readiness; they do not prove an end-to-end transfer.
+
+Optional `HURDLY_HOOK_START` and `HURDLY_HOOK_STOP` name absolute executable paths. Each runs without a shell or inherited environment, with output discarded and a five-second limit. On Darwin and Linux, the process group is terminated when the hook completes or times out. Hooks are unsupported on other platforms. A start-hook failure prevents managed startup; a stop-hook failure produces a generic warning. Hook programs must not detach from their process group.

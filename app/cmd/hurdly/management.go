@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -130,6 +131,12 @@ func startManaged(ctx context.Context, path string, c *config.Config) (*engine.P
 	if err != nil {
 		return nil, nil, err
 	}
+	startHook, stopHook := os.Getenv("HURDLY_HOOK_START"), os.Getenv("HURDLY_HOOK_STOP")
+	for _, path := range []string{startHook, stopHook} {
+		if path != "" && !filepath.IsAbs(path) {
+			return nil, nil, errors.New("hook executable must be absolute")
+		}
+	}
 	listener, err := management.Listen(address)
 	if err != nil {
 		return nil, nil, err
@@ -154,6 +161,13 @@ func startManaged(ctx context.Context, path string, c *config.Config) (*engine.P
 		listener.Close()
 		return nil, nil, err
 	}
+	if startHook != "" {
+		if err := (management.Hook{Executable: startHook, Timeout: 5 * time.Second}).Run(ctx); err != nil {
+			runtime.Close()
+			listener.Close()
+			return nil, nil, err
+		}
+	}
 	server := &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second}
 	go server.Serve(listener)
 	watchCtx, cancelWatch := context.WithCancel(ctx)
@@ -176,7 +190,16 @@ func startManaged(ctx context.Context, path string, c *config.Config) (*engine.P
 			}
 		}
 	}()
-	return runtime, func() { cancelWatch(); server.Close(); <-watchDone }, nil
+	return runtime, func() {
+		cancelWatch()
+		server.Close()
+		<-watchDone
+		if stopHook != "" {
+			if err := (management.Hook{Executable: stopHook, Timeout: 5 * time.Second}).Run(context.Background()); err != nil {
+				fmt.Fprintln(os.Stderr, "warning: lifecycle hook failed")
+			}
+		}
+	}, nil
 }
 func control(args []string) error {
 	address, token, err := controlSettings()

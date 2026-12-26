@@ -11,7 +11,6 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -284,9 +283,7 @@ func (h Hook) Run(ctx context.Context) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, h.Timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, h.Executable, h.Args...)
-	cmd.Env = []string{}
-	if err := cmd.Run(); err != nil {
+	if err := runHook(ctx, h.Executable, h.Args); err != nil {
 		return errors.New("hook failed")
 	}
 	return nil

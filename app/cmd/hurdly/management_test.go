@@ -1,14 +1,20 @@
 package main
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/d1ys3nk0/hurdly/app/internal/config"
 	"github.com/d1ys3nk0/hurdly/app/internal/management"
@@ -34,6 +40,17 @@ func TestManagedRuntimeReloadAndControls(t *testing.T) {
 	}
 	t.Setenv("HURDLY_CONTROL_TOKEN_FILE", tokenFile)
 	t.Setenv("HURDLY_CONTROL_ADDRESS", control)
+	startMarker := filepath.Join(dir, "started")
+	stopMarker := filepath.Join(dir, "stopped")
+	startHook := filepath.Join(dir, "start-hook")
+	stopHook := filepath.Join(dir, "stop-hook")
+	for script, marker := range map[string]string{startHook: startMarker, stopHook: stopMarker} {
+		if err := os.WriteFile(script, []byte("#!/bin/sh\n/bin/echo ok > "+marker+"\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("HURDLY_HOOK_START", startHook)
+	t.Setenv("HURDLY_HOOK_STOP", stopHook)
 	content := func(action string) string {
 		return fmt.Sprintf(`{"sources":[{"name":"s","path":"missing"}],"health_profiles":[{"name":"h","rounds":1,"successes":1}],"pools":[{"name":"p","sources":["s"],"health_profile":"h"}],"policies":[{"name":"r","default_action":%q}],"listeners":[{"name":"l","type":"http","listen":%q,"pool":"p","policy":"r","allowed_sources":["127.0.0.0/8"]}]}`, action, proxy)
 	}
@@ -52,7 +69,9 @@ func TestManagedRuntimeReloadAndControls(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer runtime.Close()
-	defer stop()
+	if _, err := os.Stat(startMarker); err != nil {
+		t.Fatal("start hook did not run", err)
+	}
 	client, err := management.NewClient(control, token)
 	if err != nil {
 		t.Fatal(err)
@@ -96,4 +115,104 @@ func TestManagedRuntimeReloadAndControls(t *testing.T) {
 	if code, b := request("GET", "/v1/status", ""); code != 200 || !strings.Contains(b, `"name":"p"`) {
 		t.Fatal(code, b)
 	}
+	stop()
+	if _, err := os.Stat(stopMarker); err != nil {
+		t.Fatal("stop hook did not run", err)
+	}
+}
+
+func TestHookBoundedAndEnvironmentExcluded(t *testing.T) {
+	dir := t.TempDir()
+	script := filepath.Join(dir, "hook")
+	marker := filepath.Join(dir, "marker")
+	content := "#!/bin/sh\nif [ -n \"$HURDLY_TEST_SECRET\" ]; then exit 7; fi\n/bin/echo ok > " + marker + "\nexec /bin/sleep 5\n"
+	if err := os.WriteFile(script, []byte(content), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HURDLY_TEST_SECRET", "must-not-inherit")
+	start := time.Now()
+	err := (management.Hook{Executable: script, Timeout: time.Second}).Run(context.Background())
+	if err == nil {
+		t.Fatal("expected timeout")
+	}
+	if time.Since(start) > 3*time.Second {
+		t.Fatal("hook did not stop promptly")
+	}
+	if b, e := os.ReadFile(marker); e != nil || string(b) != "ok\n" {
+		t.Fatalf("hook environment: %q %v", b, e)
+	}
+}
+
+func TestCLISelectAndResurvey(t *testing.T) {
+	exit := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, b, e := w.(http.Hijacker).Hijack()
+		if e != nil {
+			return
+		}
+		defer c.Close()
+		fmt.Fprint(c, "HTTP/1.1 200 Connection Established\r\n\r\n")
+		req, e := http.ReadRequest(bufio.NewReader(b))
+		if e != nil {
+			return
+		}
+		req.Body.Close()
+		fmt.Fprint(c, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx")
+	}))
+	defer exit.Close()
+	free := func() string {
+		l, e := net.Listen("tcp", "127.0.0.1:0")
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer l.Close()
+		return l.Addr().String()
+	}
+	proxy, address := free(), free()
+	dir := t.TempDir()
+	nodes := filepath.Join(dir, "nodes")
+	if e := os.WriteFile(nodes, []byte(exit.URL), 0600); e != nil {
+		t.Fatal(e)
+	}
+	token := filepath.Join(dir, "token")
+	if e := os.WriteFile(token, []byte(strings.Repeat("t", 32)), 0600); e != nil {
+		t.Fatal(e)
+	}
+	t.Setenv("HURDLY_CONTROL_TOKEN_FILE", token)
+	t.Setenv("HURDLY_CONTROL_ADDRESS", address)
+	cfg := &config.Config{Sources: []config.Source{{Name: "s", Path: nodes}}, HealthProfiles: []config.HealthProfile{{Name: "h", Rounds: 1, Successes: 1, Targets: []config.HealthTarget{{URL: "http://example.test/", Bytes: 1}}}}, Pools: []config.Pool{{Name: "p", Sources: []string{"s"}, HealthProfile: "h", Strategy: "manual"}}, Policies: []config.Policy{{Name: "r"}}, Listeners: []config.Listener{{Name: "l", Type: "http", Listen: proxy, Pool: "p", Policy: "r", AllowedSources: []string{"127.0.0.0/8"}}}}
+	runtime, stop, e := startManaged(context.Background(), "", cfg)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer runtime.Close()
+	defer stop()
+	binary := filepath.Join(dir, "hurdly")
+	build := exec.Command("go", "build", "-tags", "with_quic,with_utls", "-o", binary, ".")
+	if b, e := build.CombinedOutput(); e != nil {
+		t.Fatalf("build: %v %s", e, b)
+	}
+	run := func(args ...string) []byte {
+		cmd := exec.Command(binary, args...)
+		b, e := cmd.CombinedOutput()
+		if e != nil {
+			t.Fatalf("%v: %v %s", args, e, b)
+		}
+		return b
+	}
+	var snapshot management.Snapshot
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if e = json.Unmarshal(run("status"), &snapshot); e != nil {
+			t.Fatal(e)
+		}
+		if len(snapshot.Servers) > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("pool never qualified")
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	run("select", "p", snapshot.Servers[0].Name)
+	run("resurvey", "p")
 }
