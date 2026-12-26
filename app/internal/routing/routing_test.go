@@ -21,3 +21,16 @@ func TestInboundPolicyAndPool(t *testing.T) {
 		}
 	}
 }
+
+func TestDestinationPortDoesNotChangePolicy(t *testing.T) {
+	c := &config.Config{Policies: []config.Policy{{Name: "p", Rules: []config.Rule{{Domain: "example.test", Action: "block"}, {IP: "2001:db8::1", Action: "direct"}}}}, Listeners: []config.Listener{{Name: "i", Policy: "p", Pool: "pool"}}}
+	r, err := routing.New(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ host, action string }{{"example.test", "block"}, {"example.test:443", "block"}, {"2001:db8::1", "direct"}, {"[2001:db8::1]:443", "direct"}} {
+		if got := r.Decide("i", tc.host); got.Action != tc.action {
+			t.Errorf("%s: %+v", tc.host, got)
+		}
+	}
+}
