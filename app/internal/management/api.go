@@ -58,6 +58,8 @@ type DiagnosticRequest struct {
 	Destination string `json:"destination"`
 }
 type Diagnostic struct {
+	Inbound      string `json:"inbound"`
+	Reachability string `json:"reachability"`
 	ObservedExit string `json:"observed_exit"`
 	Route        string `json:"route"`
 	Reason       string `json:"reason"`

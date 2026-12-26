@@ -25,12 +25,14 @@ import (
 const defaultControlAddress = "127.0.0.1:8765"
 
 type managedRuntime struct {
-	runtime *engine.PortableRuntime
-	path    string
-	mu      sync.Mutex
-	cfg     *config.Config
-	router  *routing.Dispatcher
-	hub     *management.Hub
+	runtime    *engine.PortableRuntime
+	path       string
+	mu         sync.Mutex
+	cfg        *config.Config
+	router     *routing.Dispatcher
+	hub        *management.Hub
+	observed   map[routing.Decision]string
+	observedMu sync.Mutex
 }
 
 func (m *managedRuntime) Decide(inbound, destination string) routing.Decision {
@@ -82,7 +84,13 @@ func (m *managedRuntime) Resurvey(ctx context.Context, p string) error {
 }
 func (m *managedRuntime) Diagnose(_ context.Context, r management.DiagnosticRequest) (management.Diagnostic, error) {
 	d := m.Decide(r.Inbound, r.Destination)
-	return management.Diagnostic{Route: d.Action, Reason: d.Rule, ObservedExit: "unknown"}, nil
+	m.observedMu.Lock()
+	id := m.observed[d]
+	m.observedMu.Unlock()
+	if id == "" {
+		id = "unknown"
+	}
+	return management.Diagnostic{Inbound: d.Inbound, Route: d.Action, Reason: d.Rule, ObservedExit: id, Reachability: "unknown"}, nil
 }
 func (m *managedRuntime) UpdateOverrides(_ context.Context, update management.OverrideUpdate) error {
 	m.mu.Lock()
@@ -182,8 +190,16 @@ func startManaged(ctx context.Context, path string, c *config.Config) (*engine.P
 		return nil, nil, err
 	}
 	hub, _ := management.NewHub(16, 16)
-	m := &managedRuntime{cfg: c, path: path, hub: hub, router: router}
-	runtime, err := engine.StartPortableRuntime(ctx, c, engine.PortableOptions{Decider: m, OnSelected: func(routing.Decision, string) { hub.Publish() }})
+	m := &managedRuntime{cfg: c, path: path, hub: hub, router: router, observed: make(map[routing.Decision]string)}
+	runtime, err := engine.StartPortableRuntime(ctx, c, engine.PortableOptions{Decider: m, OnSelected: func(d routing.Decision, id string) {
+		m.observedMu.Lock()
+		if len(m.observed) >= 256 {
+			m.observed = make(map[routing.Decision]string)
+		}
+		m.observed[d] = id
+		m.observedMu.Unlock()
+		hub.Publish()
+	}})
 	if err != nil {
 		listener.Close()
 		return nil, nil, err

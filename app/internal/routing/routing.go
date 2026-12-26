@@ -9,7 +9,10 @@ import (
 	"github.com/d1ys3nk0/hurdly/app/internal/config"
 )
 
-type Decision struct{ Action, Pool, Inbound, Rule string }
+type Decision struct {
+	Action, Pool, Inbound, Rule, Destination string
+	Generation                               uint64
+}
 
 // Decider is the live route selection boundary used by the engine.
 type Decider interface {
@@ -31,7 +34,10 @@ type inbound struct {
 	pool   string
 	policy policy
 }
-type Router struct{ inbounds map[string]inbound }
+type Router struct {
+	inbounds   map[string]inbound
+	generation uint64
+}
 
 // New compiles an immutable routing snapshot. Pool membership is deliberately
 // absent: a proxy decision names only the pool associated with its inbound.
@@ -111,7 +117,7 @@ func New(c *config.Config) (*Router, error) {
 func (r *Router) Decide(name, destination string) Decision {
 	in, ok := r.inbounds[name]
 	if !ok {
-		return Decision{Action: "block"}
+		return Decision{Action: "block", Destination: strings.ToLower(strings.TrimSuffix(destination, ".")), Generation: r.generation}
 	}
 	host := strings.ToLower(strings.TrimSuffix(destination, "."))
 	ip, err := netip.ParseAddr(host)
@@ -125,8 +131,8 @@ func (r *Router) Decide(name, destination string) Decision {
 		}
 	}
 	if action == "proxy" {
-		return Decision{Action: action, Pool: in.pool, Inbound: name, Rule: matched}
+		return Decision{Action: action, Pool: in.pool, Inbound: name, Rule: matched, Destination: host, Generation: r.generation}
 	}
-	return Decision{Action: action, Inbound: name, Rule: matched}
+	return Decision{Action: action, Inbound: name, Rule: matched, Destination: host, Generation: r.generation}
 }
 func valid(action string) bool { return action == "direct" || action == "block" || action == "proxy" }

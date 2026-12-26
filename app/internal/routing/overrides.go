@@ -17,11 +17,12 @@ import (
 // Dispatcher publishes immutable snapshots while flows select routes concurrently.
 // Overrides precede policy rules; both lists use first-match precedence.
 type Dispatcher struct {
-	mu        sync.Mutex
-	current   atomic.Pointer[Router]
-	base      config.Config
-	overrides map[string][]config.Rule
-	path      string
+	mu         sync.Mutex
+	current    atomic.Pointer[Router]
+	base       config.Config
+	overrides  map[string][]config.Rule
+	path       string
+	generation uint64
 }
 
 // NewDispatcher restores a previously persisted override set, if present.
@@ -62,6 +63,8 @@ func NewDispatcher(c *config.Config, statePath string) (*Dispatcher, error) {
 	if err != nil {
 		return nil, err
 	}
+	d.generation++
+	r.generation = d.generation
 	d.current.Store(r)
 	return d, nil
 }
@@ -129,6 +132,8 @@ func (d *Dispatcher) Update(policy string, rules []config.Rule) error {
 		}
 	}
 	d.overrides = next
+	d.generation++
+	snapshot.generation = d.generation
 	d.current.Store(snapshot)
 	return nil
 }
@@ -174,6 +179,8 @@ func (d *Dispatcher) Reload(c *config.Config) error {
 		d.base = old
 		return err
 	}
+	d.generation++
+	snapshot.generation = d.generation
 	d.current.Store(snapshot)
 	return nil
 }
