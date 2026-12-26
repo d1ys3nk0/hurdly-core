@@ -1,0 +1,242 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"reflect"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/d1ys3nk0/hurdly/app/internal/config"
+	"github.com/d1ys3nk0/hurdly/app/internal/engine"
+	"github.com/d1ys3nk0/hurdly/app/internal/management"
+	"github.com/d1ys3nk0/hurdly/app/internal/pool"
+	"github.com/d1ys3nk0/hurdly/app/internal/routing"
+)
+
+const defaultControlAddress = "127.0.0.1:8765"
+
+type managedRuntime struct {
+	runtime *engine.PortableRuntime
+	path    string
+	mu      sync.Mutex
+	cfg     *config.Config
+	router  atomic.Pointer[routing.Router]
+	hub     *management.Hub
+}
+
+func (m *managedRuntime) Decide(inbound, destination string) routing.Decision {
+	return m.router.Load().Decide(inbound, destination)
+}
+func (m *managedRuntime) Snapshot(context.Context) (management.Snapshot, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s := management.Snapshot{Running: true}
+	for _, p := range m.cfg.Pools {
+		state, err := m.runtime.Snapshot(p.Name)
+		if err != nil {
+			return s, err
+		}
+		s.Pools = append(s.Pools, management.Pool{Name: p.Name, Ready: state.State == pool.Ready})
+		for _, v := range state.Active {
+			s.Servers = append(s.Servers, management.Server{Name: v.ID, Pool: p.Name, Available: true})
+		}
+		for _, v := range state.Reserve {
+			s.Servers = append(s.Servers, management.Server{Name: v.ID, Pool: p.Name, Available: false})
+		}
+	}
+	return s, nil
+}
+func (m *managedRuntime) Select(ctx context.Context, s management.Selection) error {
+	err := m.runtime.Pin(ctx, s.Pool, s.Server)
+	if err == nil {
+		m.hub.Publish()
+	}
+	return err
+}
+func (m *managedRuntime) Resurvey(ctx context.Context, p string) error {
+	err := m.runtime.Resurvey(ctx, p)
+	if err == nil {
+		m.hub.Publish()
+	}
+	return err
+}
+func (m *managedRuntime) Diagnose(_ context.Context, r management.DiagnosticRequest) (management.Diagnostic, error) {
+	d := m.Decide(r.Inbound, r.Destination)
+	return management.Diagnostic{Route: d.Action, Reason: d.Rule}, nil
+}
+func (m *managedRuntime) Reload(context.Context) error {
+	next, err := config.Load(m.path)
+	if err != nil {
+		return err
+	}
+	if err = engine.ValidatePortable(next); err != nil {
+		return err
+	}
+	router, err := routing.New(next)
+	if err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	oldCopy, newCopy := *m.cfg, *next
+	oldCopy.Policies = nil
+	newCopy.Policies = nil
+	if !reflect.DeepEqual(oldCopy, newCopy) {
+		return errors.New("reload supports policy changes only")
+	}
+	m.cfg = next
+	m.router.Store(router)
+	m.hub.Publish()
+	return nil
+}
+func controlSettings() (string, string, error) {
+	path := os.Getenv("HURDLY_CONTROL_TOKEN_FILE")
+	if path == "" {
+		return "", "", errors.New("HURDLY_CONTROL_TOKEN_FILE is required")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", "", errors.New("cannot open control token file")
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
+		return "", "", errors.New("control token file must be private and regular")
+	}
+	b, err := io.ReadAll(io.LimitReader(f, 4097))
+	if err != nil || len(b) > 4096 {
+		return "", "", errors.New("invalid control token file")
+	}
+	token := strings.TrimSpace(string(b))
+	if len(token) < 32 || strings.ContainsAny(token, "\r\n") {
+		return "", "", errors.New("invalid control token")
+	}
+	address := os.Getenv("HURDLY_CONTROL_ADDRESS")
+	if address == "" {
+		address = defaultControlAddress
+	}
+	return address, token, nil
+}
+func startManaged(ctx context.Context, path string, c *config.Config) (*engine.PortableRuntime, func(), error) {
+	address, token, err := controlSettings()
+	if err != nil {
+		return nil, nil, err
+	}
+	listener, err := management.Listen(address)
+	if err != nil {
+		return nil, nil, err
+	}
+	router, err := routing.New(c)
+	if err != nil {
+		listener.Close()
+		return nil, nil, err
+	}
+	hub, _ := management.NewHub(16, 16)
+	m := &managedRuntime{cfg: c, path: path, hub: hub}
+	m.router.Store(router)
+	runtime, err := engine.StartPortableRuntime(ctx, c, engine.PortableOptions{Decider: m, OnSelected: func(routing.Decision, string) { hub.Publish() }})
+	if err != nil {
+		listener.Close()
+		return nil, nil, err
+	}
+	m.runtime = runtime
+	handler, err := management.Handler(token, m, hub)
+	if err != nil {
+		runtime.Close()
+		listener.Close()
+		return nil, nil, err
+	}
+	server := &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second}
+	go server.Serve(listener)
+	watchCtx, cancelWatch := context.WithCancel(ctx)
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		previous, _ := m.Snapshot(watchCtx)
+		for {
+			select {
+			case <-watchCtx.Done():
+				return
+			case <-ticker.C:
+				current, err := m.Snapshot(watchCtx)
+				if err == nil && !reflect.DeepEqual(previous, current) {
+					hub.Publish()
+					previous = current
+				}
+			}
+		}
+	}()
+	return runtime, func() { cancelWatch(); server.Close(); <-watchDone }, nil
+}
+func control(args []string) error {
+	address, token, err := controlSettings()
+	if err != nil {
+		return err
+	}
+	client, err := management.NewClient(address, token)
+	if err != nil {
+		return err
+	}
+	method, path, body := "GET", "/v1/status", ""
+	switch args[0] {
+	case "status", "pools", "servers":
+		if len(args) != 1 {
+			return errors.New("invalid arguments")
+		}
+	case "events":
+		if len(args) != 1 {
+			return errors.New("invalid arguments")
+		}
+		path = "/v1/events"
+	case "select":
+		if len(args) != 3 {
+			return errors.New("select requires pool and server")
+		}
+		method, path = "POST", "/v1/select"
+		b, _ := json.Marshal(management.Selection{Pool: args[1], Server: args[2]})
+		body = string(b)
+	case "resurvey":
+		if len(args) != 2 {
+			return errors.New("resurvey requires pool")
+		}
+		method, path = "POST", "/v1/resurvey"
+		b, _ := json.Marshal(map[string]string{"pool": args[1]})
+		body = string(b)
+	case "diagnose":
+		if len(args) != 3 {
+			return errors.New("diagnose requires inbound and destination")
+		}
+		method, path = "POST", "/v1/diagnose"
+		b, _ := json.Marshal(management.DiagnosticRequest{Inbound: args[1], Destination: args[2]})
+		body = string(b)
+	case "reload":
+		if len(args) != 1 {
+			return errors.New("invalid arguments")
+		}
+		method, path = "POST", "/v1/reload"
+	default:
+		return errors.New("unknown command")
+	}
+	ctx, cancel := signalContext()
+	defer cancel()
+	response, err := client.Do(ctx, method, path, strings.NewReader(body))
+	if err != nil {
+		return errors.New("control request failed")
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return fmt.Errorf("control request failed: HTTP %d", response.StatusCode)
+	}
+	_, err = io.Copy(os.Stdout, response.Body)
+	return err
+}

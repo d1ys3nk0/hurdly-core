@@ -16,6 +16,16 @@ import (
 var version = "dev"
 
 func main() {
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "status", "pools", "servers", "events", "select", "resurvey", "diagnose", "reload":
+			if err := control(os.Args[1:]); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
+			return
+		}
+	}
 	if len(os.Args) == 2 && os.Args[1] == "version" {
 		fmt.Println(version)
 		return
@@ -47,18 +57,23 @@ func run(path string) error {
 	if err != nil {
 		return fmt.Errorf("read configuration: %w", err)
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := signalContext()
 	defer stop()
 	var fields map[string]json.RawMessage
 	_ = json.Unmarshal(data, &fields)
 	var instance interface{ Close() error }
+	var stopControl func()
 	if _, portable := fields["listeners"]; portable {
 		c, loadErr := config.Load(path)
 		if loadErr != nil {
 			return loadErr
 		}
 		var portable *engine.PortableRuntime
-		portable, err = engine.StartPortableRuntime(ctx, c, engine.PortableOptions{})
+		if os.Getenv("HURDLY_CONTROL_TOKEN_FILE") != "" {
+			portable, stopControl, err = startManaged(ctx, path, c)
+		} else {
+			portable, err = engine.StartPortableRuntime(ctx, c, engine.PortableOptions{})
+		}
 		if err == nil {
 			if portable.SourceFailures() > 0 {
 				fmt.Fprintln(os.Stderr, "warning: one or more sources unavailable")
@@ -72,5 +87,12 @@ func run(path string) error {
 		return err
 	}
 	<-ctx.Done()
+	if stopControl != nil {
+		stopControl()
+	}
 	return instance.Close()
+}
+
+func signalContext() (context.Context, context.CancelFunc) {
+	return signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 }
