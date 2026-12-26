@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"sync"
+	"time"
 
 	"github.com/d1ys3nk0/hurdly/app/internal/health"
 	"github.com/d1ys3nk0/hurdly/app/internal/source"
@@ -21,15 +22,18 @@ import (
 type Candidate struct {
 	id    string
 	route *health.Route
+	batch *Batch
+	gate  chan struct{}
 }
 
 func (c Candidate) ID() string           { return c.id }
 func (c Candidate) Route() *health.Route { return c.route }
 
 type Batch struct {
-	mu         sync.Mutex
+	mu         sync.RWMutex
 	box        *box.Box
 	candidates []Candidate
+	monitor    health.Monitor
 }
 
 func (b *Batch) Candidates() []Candidate {
@@ -47,6 +51,37 @@ func (b *Batch) Close() error {
 	b.box = nil
 	return err
 }
+
+// Evaluate shares only measurements taken in this batch. The per-candidate gate
+// coalesces identical rounds without serializing unrelated candidates.
+func (c Candidate) Evaluate(ctx context.Context, p health.Profile) (health.Decision, error) {
+	if c.batch == nil || c.route == nil || c.gate == nil {
+		return health.Decision{}, errors.New("invalid candidate")
+	}
+	select {
+	case c.gate <- struct{}{}:
+		defer func() { <-c.gate }()
+	case <-ctx.Done():
+		return health.Decision{}, ctx.Err()
+	}
+	c.batch.mu.RLock()
+	defer c.batch.mu.RUnlock()
+	if c.batch.box == nil {
+		return health.Decision{}, errors.New("candidate batch closed")
+	}
+	return c.batch.monitor.Evaluate(ctx, c.route, p, 24*time.Hour)
+}
+
+// Open reports whether this candidate's batch is available for qualification.
+func (c Candidate) Open() bool {
+	if c.batch == nil {
+		return false
+	}
+	c.batch.mu.RLock()
+	defer c.batch.mu.RUnlock()
+	return c.batch.box != nil
+}
+func (c Candidate) SameBatch(other Candidate) bool { return c.batch != nil && c.batch == other.batch }
 
 // New creates one no-listener engine and binds routes to immutable imported options.
 func New(ctx context.Context, candidates []source.Candidate) (*Batch, error) {
@@ -109,7 +144,7 @@ func New(ctx context.Context, candidates []source.Candidate) (*Batch, error) {
 			b.Close()
 			return nil, e
 		}
-		b.candidates = append(b.candidates, Candidate{id: c.ID, route: route})
+		b.candidates = append(b.candidates, Candidate{id: c.ID, route: route, batch: b, gate: make(chan struct{}, 1)})
 	}
 	return b, nil
 }

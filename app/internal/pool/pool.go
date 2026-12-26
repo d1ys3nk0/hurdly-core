@@ -32,6 +32,7 @@ type Config struct {
 	Full                           bool
 	SurveyTimeout                  time.Duration
 	Profile                        health.Profile
+	PreviouslyHealthy              map[string]bool
 }
 type Member struct {
 	ID     string
@@ -74,15 +75,19 @@ func (p *Pool) publish(s Snapshot) { p.mu.Lock(); p.snapshot = s; p.mu.Unlock() 
 
 // Survey is synchronous; callers may run different pools concurrently. Each invocation
 // retains still-present, previously qualified members during a repeat survey.
-func (p *Pool) Survey(ctx context.Context, c Config, bound []candidateroute.Candidate, monitor *health.Monitor) error {
+func (p *Pool) Survey(ctx context.Context, c Config, bound []candidateroute.Candidate) error {
 	candidates := make([]Candidate, len(bound))
+	lookup := make(map[*health.Route]candidateroute.Candidate, len(bound))
 	for i, b := range bound {
-		candidates[i] = Candidate{Source: source.Candidate{ID: b.ID()}, Route: b.Route()}
+		if !b.Open() || (i > 0 && !b.SameBatch(bound[0])) {
+			return errors.New("invalid or closed candidate batch")
+		}
+		candidates[i] = Candidate{Source: source.Candidate{ID: b.ID()}, Route: b.Route(), PreviouslyHealthy: c.PreviouslyHealthy[b.ID()]}
+		lookup[b.Route()] = b
 	}
-	if monitor == nil {
-		return errors.New("missing health monitor")
-	}
-	return p.survey(ctx, c, candidates, freshEvaluator(monitor))
+	return p.survey(ctx, c, candidates, func(ctx context.Context, r *health.Route, profile health.Profile) (health.Decision, error) {
+		return lookup[r].Evaluate(ctx, profile)
+	})
 }
 
 func (p *Pool) survey(ctx context.Context, c Config, candidates []Candidate, evaluate evaluator) error {

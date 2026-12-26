@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"github.com/d1ys3nk0/hurdly/app/internal/candidateroute"
 	"github.com/d1ys3nk0/hurdly/app/internal/health"
 	"github.com/d1ys3nk0/hurdly/app/internal/source"
 	"github.com/sagernet/sing-box/adapter"
@@ -11,6 +12,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -314,5 +316,76 @@ func TestRealHealthMultiRoundMedianRanking(t *testing.T) {
 	s := p.Snapshot()
 	if s.State != Ready || len(s.Active) != 1 || s.Active[0].ID != "a" || len(s.Reserve) != 1 || s.Reserve[0].ID != "b" || a.calls.Load() != 3 || b.calls.Load() != 3 {
 		t.Fatalf("actual health median: %+v calls %d %d", s, a.calls.Load(), b.calls.Load())
+	}
+}
+
+func TestBoundBatchSharesFreshMeasurementsAcrossPools(t *testing.T) {
+	var hits [2]atomic.Int32
+	proxy := func(i int) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != "CONNECT" {
+				http.Error(w, "CONNECT", 400)
+				return
+			}
+			hits[i].Add(1)
+			c, b, e := w.(http.Hijacker).Hijack()
+			if e != nil {
+				return
+			}
+			defer c.Close()
+			fmt.Fprint(c, "HTTP/1.1 200 Connection Established\r\n\r\n")
+			req, e := http.ReadRequest(bufio.NewReader(b))
+			if e == nil {
+				req.Body.Close()
+				fmt.Fprint(c, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx")
+			}
+		}))
+	}
+	a, b := proxy(0), proxy(1)
+	defer a.Close()
+	defer b.Close()
+	nodes, err := source.Import(context.Background(), []source.Input{{Name: "test", Data: []byte(a.URL + "\n" + b.URL)}}, source.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch, err := candidateroute.New(context.Background(), nodes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	candidates := batch.Candidates()
+	pr := profile()
+	pr.Rounds = 3
+	pr.Successes = 2
+	cfg := Config{Minimum: 1, ActiveLimit: 1, Parallel: 2, SurveyTimeout: time.Second, Profile: pr}
+	cfg2 := cfg
+	cfg2.Profile.Successes = 3
+	var p1, p2 Pool
+	done := make(chan error, 2)
+	go func() { done <- p1.Survey(context.Background(), cfg, candidates) }()
+	go func() { done <- p2.Survey(context.Background(), cfg2, candidates) }()
+	for i := 0; i < 2; i++ {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if p1.Snapshot().State != Ready || p2.Snapshot().State != Ready || hits[0].Load() != 3 || hits[1].Load() != 3 {
+		t.Fatalf("pool states %+v %+v hits %d %d", p1.Snapshot(), p2.Snapshot(), hits[0].Load(), hits[1].Load())
+	}
+	if err := batch.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := p1.Survey(context.Background(), cfg, candidates); err == nil {
+		t.Fatal("closed batch admitted")
+	}
+	second, err := candidateroute.New(context.Background(), nodes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	if err := p1.Survey(context.Background(), cfg, second.Candidates()); err != nil {
+		t.Fatal(err)
+	}
+	if hits[0].Load() != 6 || hits[1].Load() != 6 {
+		t.Fatalf("old batch reused: %d %d", hits[0].Load(), hits[1].Load())
 	}
 }
