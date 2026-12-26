@@ -66,9 +66,12 @@ type Pool struct {
 	Affinity      string   `json:"affinity,omitempty"`
 }
 type Rule struct {
-	Domain string `json:"domain,omitempty"`
-	CIDR   string `json:"cidr,omitempty"`
-	Action string `json:"action"`
+	Name         string `json:"name,omitempty"`
+	DomainSuffix string `json:"domain_suffix,omitempty"`
+	IP           string `json:"ip,omitempty"`
+	Domain       string `json:"domain,omitempty"`
+	CIDR         string `json:"cidr,omitempty"`
+	Action       string `json:"action"`
 }
 
 type User struct {
@@ -275,10 +278,16 @@ func (c *Config) validate() error {
 			return fmt.Errorf("policies[%d]: invalid default action", i)
 		}
 		for _, rule := range p.Rules {
-			if !validAction(rule.Action) || (rule.Domain == "") == (rule.CIDR == "") {
+			count := 0
+			for _, value := range []string{rule.Domain, rule.DomainSuffix, rule.IP, rule.CIDR} {
+				if value != "" {
+					count++
+				}
+			}
+			if !validAction(rule.Action) || count != 1 {
 				return fmt.Errorf("policies[%d]: invalid rule", i)
 			}
-			if rule.Domain != "" && (strings.TrimSpace(rule.Domain) != rule.Domain || strings.ContainsAny(rule.Domain, "/ :*")) {
+			if (rule.Domain != "" && (strings.TrimSpace(rule.Domain) != rule.Domain || strings.ContainsAny(rule.Domain, "/ :*"))) || (rule.DomainSuffix != "" && (strings.TrimSpace(rule.DomainSuffix) != rule.DomainSuffix || strings.ContainsAny(rule.DomainSuffix, "/ :*"))) || (rule.IP != "" && net.ParseIP(rule.IP) == nil) {
 				return fmt.Errorf("policies[%d]: invalid rule", i)
 			}
 			if rule.CIDR != "" {

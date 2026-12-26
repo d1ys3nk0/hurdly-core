@@ -9,9 +9,17 @@ import (
 	"github.com/d1ys3nk0/hurdly/app/internal/config"
 )
 
-type Decision struct{ Action, Pool string }
+type Decision struct{ Action, Pool, Inbound, Rule string }
+
+// Decider is the live route selection boundary used by the engine.
+type Decider interface {
+	Decide(name, destination string) Decision
+}
 type rule struct {
 	domain string
+	suffix string
+	ip     netip.Addr
+	name   string
 	prefix netip.Prefix
 	action string
 }
@@ -47,11 +55,33 @@ func New(c *config.Config) (*Router, error) {
 			return nil, fmt.Errorf("invalid default action")
 		}
 		compiled := policy{fallback: fallback}
-		for _, r := range p.Rules {
-			if !valid(r.Action) || (r.Domain == "") == (r.CIDR == "") {
+		for i, r := range p.Rules {
+			count := 0
+			for _, value := range []string{r.Domain, r.DomainSuffix, r.IP, r.CIDR} {
+				if value != "" {
+					count++
+				}
+			}
+			if !valid(r.Action) || count != 1 {
 				return nil, fmt.Errorf("invalid rule")
 			}
-			item := rule{domain: strings.ToLower(strings.TrimSuffix(r.Domain, ".")), action: r.Action}
+			item := rule{domain: strings.ToLower(strings.TrimSuffix(r.Domain, ".")), suffix: strings.ToLower(strings.TrimSuffix(r.DomainSuffix, ".")), name: r.Name, action: r.Action}
+			if item.name == "" {
+				item.name = fmt.Sprintf("%s:%d", p.Name, i+1)
+			}
+			for _, domain := range []string{r.Domain, r.DomainSuffix} {
+				if domain != "" && (strings.TrimSpace(domain) != domain || strings.ContainsAny(domain, "/ :*")) {
+					return nil, fmt.Errorf("invalid rule domain")
+				}
+			}
+			if r.IP != "" {
+				var err error
+				item.ip, err = netip.ParseAddr(r.IP)
+				if err != nil {
+					return nil, fmt.Errorf("invalid rule IP")
+				}
+				item.ip = item.ip.Unmap()
+			}
 			if r.CIDR != "" {
 				var err error
 				item.prefix, err = netip.ParsePrefix(r.CIDR)
@@ -86,15 +116,17 @@ func (r *Router) Decide(name, destination string) Decision {
 	host := strings.ToLower(strings.TrimSuffix(destination, "."))
 	ip, err := netip.ParseAddr(host)
 	action := in.policy.fallback
+	matched := ""
 	for _, rule := range in.policy.rules {
-		if (rule.domain != "" && host == rule.domain) || (rule.prefix.IsValid() && err == nil && rule.prefix.Contains(ip.Unmap())) {
+		if (rule.domain != "" && host == rule.domain) || (rule.suffix != "" && (host == rule.suffix || strings.HasSuffix(host, "."+rule.suffix))) || (rule.ip.IsValid() && err == nil && rule.ip == ip.Unmap()) || (rule.prefix.IsValid() && err == nil && rule.prefix.Contains(ip.Unmap())) {
 			action = rule.action
+			matched = rule.name
 			break
 		}
 	}
 	if action == "proxy" {
-		return Decision{Action: action, Pool: in.pool}
+		return Decision{Action: action, Pool: in.pool, Inbound: name, Rule: matched}
 	}
-	return Decision{Action: action}
+	return Decision{Action: action, Inbound: name, Rule: matched}
 }
 func valid(action string) bool { return action == "direct" || action == "block" || action == "proxy" }
