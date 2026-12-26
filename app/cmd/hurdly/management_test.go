@@ -40,6 +40,7 @@ func TestManagedRuntimeReloadAndControls(t *testing.T) {
 	}
 	t.Setenv("HURDLY_CONTROL_TOKEN_FILE", tokenFile)
 	t.Setenv("HURDLY_CONTROL_ADDRESS", control)
+	t.Setenv("HURDLY_OVERRIDES_FILE", filepath.Join(dir, "overrides.json"))
 	startMarker := filepath.Join(dir, "started")
 	stopMarker := filepath.Join(dir, "stopped")
 	startHook := filepath.Join(dir, "start-hook")
@@ -112,10 +113,36 @@ func TestManagedRuntimeReloadAndControls(t *testing.T) {
 	if !strings.Contains(diagnose(), `"route":"block"`) {
 		t.Fatal("valid reload not applied")
 	}
+	if code, b := request("POST", "/v1/overrides", `{"policy":"r","rules":[{"name":"saved","domain":"example.test","action":"direct"}]}`); code != 200 {
+		t.Fatal(code, b)
+	}
+	if code, _ := request("POST", "/v1/overrides", `{"policy":"r","rules":[{"cidr":"bad","action":"proxy"}]}`); code == 200 {
+		t.Fatal("invalid override accepted")
+	}
+	if !strings.Contains(diagnose(), `"reason":"saved"`) {
+		t.Fatal("override lost")
+	}
+	if code, b := request("POST", "/v1/reload", ""); code != 200 || !strings.Contains(diagnose(), `"reason":"saved"`) {
+		t.Fatal(code, b)
+	}
 	if code, b := request("GET", "/v1/status", ""); code != 200 || !strings.Contains(b, `"name":"p"`) || !strings.Contains(b, `"source_failures":1`) || !strings.Contains(b, `"default_action":"block"`) || !strings.Contains(b, `"kill_switch":true`) {
 		t.Fatal(code, b)
 	}
 	stop()
+	runtime.Close()
+	cfg, err = config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restarted, stopAgain, err := startManaged(context.Background(), path, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restarted.Close()
+	defer stopAgain()
+	if !strings.Contains(diagnose(), `"reason":"saved"`) {
+		t.Fatal("restart lost override")
+	}
 	if _, err := os.Stat(stopMarker); err != nil {
 		t.Fatal("stop hook did not run", err)
 	}
