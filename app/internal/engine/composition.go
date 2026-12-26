@@ -244,7 +244,9 @@ func (r *PortableRuntime) Close() error {
 
 // ManualPin returns the accepted manual pin for a pool, if any.
 func (r *PortableRuntime) ManualPin(name string) string {
+	r.mu.RLock()
 	p := r.pools[name]
+	r.mu.RUnlock()
 	if p == nil || p.selector == nil {
 		return ""
 	}
