@@ -57,7 +57,14 @@ func run(path string) error {
 		if loadErr != nil {
 			return loadErr
 		}
-		instance, err = engine.StartPortableRuntime(ctx, c, engine.PortableOptions{})
+		var portable *engine.PortableRuntime
+		portable, err = engine.StartPortableRuntime(ctx, c, engine.PortableOptions{})
+		if err == nil {
+			if portable.SourceFailures() > 0 {
+				fmt.Fprintln(os.Stderr, "warning: one or more sources unavailable")
+			}
+			instance = portable
+		}
 	} else {
 		instance, err = engine.Start(ctx, data)
 	}
