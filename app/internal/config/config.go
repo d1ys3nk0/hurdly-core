@@ -64,6 +64,7 @@ type Pool struct {
 	Sources       []string `json:"sources"`
 	HealthProfile string   `json:"health_profile"`
 	Affinity      string   `json:"affinity,omitempty"`
+	Strategy      string   `json:"strategy,omitempty"`
 }
 type Rule struct {
 	Name         string `json:"name,omitempty"`
@@ -256,6 +257,11 @@ func (c *Config) validate() error {
 				return fmt.Errorf("pools[%d]: duplicate source reference", i)
 			}
 			seen[s] = true
+		}
+		switch p.Strategy {
+		case "", "failover", "fastest", "round-robin", "manual":
+		default:
+			return fmt.Errorf("pools[%d]: invalid strategy", i)
 		}
 		switch p.Affinity {
 		case "", "source-ip", "username", "destination", "source-ip-destination":

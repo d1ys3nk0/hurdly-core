@@ -13,6 +13,7 @@ import (
 	"github.com/d1ys3nk0/hurdly/app/internal/health"
 	"github.com/d1ys3nk0/hurdly/app/internal/source"
 	box "github.com/sagernet/sing-box"
+	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/include"
 	"github.com/sagernet/sing-box/option"
 	singjson "github.com/sagernet/sing/common/json"
@@ -20,10 +21,11 @@ import (
 )
 
 type Candidate struct {
-	id    string
-	route *health.Route
-	batch *Batch
-	gate  chan struct{}
+	id       string
+	route    *health.Route
+	outbound adapter.Outbound
+	batch    *Batch
+	gate     chan struct{}
 }
 
 func (c Candidate) ID() string           { return c.id }
@@ -80,6 +82,22 @@ func (c Candidate) Open() bool {
 	defer c.batch.mu.RUnlock()
 	return c.batch.box != nil
 }
+
+// WithOutbound hands a bound outbound to the caller while the batch remains open.
+// The callback must arrange its flow synchronously and must not retain the outbound.
+func (c Candidate) WithOutbound(fn func(adapter.Outbound)) error {
+	if c.batch == nil || c.outbound == nil || fn == nil {
+		return errors.New("invalid candidate")
+	}
+	c.batch.mu.RLock()
+	defer c.batch.mu.RUnlock()
+	if c.batch.box == nil {
+		return errors.New("candidate batch closed")
+	}
+	fn(c.outbound)
+	return nil
+}
+
 func (c Candidate) SameBatch(other Candidate) bool { return c.batch != nil && c.batch == other.batch }
 
 // New creates one no-listener engine and binds routes to immutable imported options.
@@ -143,7 +161,7 @@ func New(ctx context.Context, candidates []source.Candidate) (*Batch, error) {
 			b.Close()
 			return nil, e
 		}
-		b.candidates = append(b.candidates, Candidate{id: c.ID, route: route, batch: b, gate: make(chan struct{}, 1)})
+		b.candidates = append(b.candidates, Candidate{id: c.ID, route: route, outbound: out, batch: b, gate: make(chan struct{}, 1)})
 	}
 	return b, nil
 }

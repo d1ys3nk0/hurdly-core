@@ -57,7 +57,7 @@ func run(path string) error {
 		if loadErr != nil {
 			return loadErr
 		}
-		instance, err = engine.StartPortable(ctx, c, nil)
+		instance, err = engine.StartPortableRuntime(ctx, c, engine.PortableOptions{})
 	} else {
 		instance, err = engine.Start(ctx, data)
 	}

@@ -42,6 +42,7 @@ func TestInvalidConfiguration(t *testing.T) {
 		"username":        strings.Replace(base, `"health_profile":"h"`, `"health_profile":"h","affinity":"username"`, 1),
 		"fallback":        strings.Replace(base, `"name":"r"`, `"name":"r","fallback":"direct"`, 1),
 		"udp":             strings.Replace(base, `"type":"socks5"`, `"type":"http","udp":true`, 1),
+		"strategy":        strings.Replace(base, `"health_profile":"h"`, `"health_profile":"h","strategy":"unknown"`, 1),
 		"unknown":         strings.Replace(base, `"name":"r"`, `"name":"r","secret":"do-not-leak"`, 1),
 		"tun username":    strings.Replace(strings.Replace(base, `"health_profile":"h"`, `"health_profile":"h","affinity":"username"`, 1), `"type":"socks5","listen":"127.0.0.1:1080"`, `"type":"tun","authentication":true`, 1),
 		"case duplicate":  strings.Replace(base, `"name":"r"`, `"name":"r","kill_switch":true,"Kill_Switch":false`, 1),
@@ -123,5 +124,17 @@ func TestRoutingConfiguration(t *testing.T) {
 				t.Fatalf("valid=%v, error=%v", tc.valid, err)
 			}
 		})
+	}
+}
+
+func TestPoolStrategy(t *testing.T) {
+	base := `{"sources":[{"name":"s","path":"nodes"}],"health_profiles":[{"name":"h","rounds":1,"successes":1}],"pools":[{"name":"p","sources":["s"],"health_profile":"h","strategy":"round-robin"}],"policies":[{"name":"r"}],"listeners":[{"name":"l","type":"http","listen":"127.0.0.1:8080","pool":"p","policy":"r"}]}`
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte(base), 0600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := config.Load(path)
+	if err != nil || c.Pools[0].Strategy != "round-robin" {
+		t.Fatalf("strategy: %v", err)
 	}
 }

@@ -12,6 +12,7 @@ import (
 
 	"github.com/d1ys3nk0/hurdly/app/internal/config"
 	"github.com/d1ys3nk0/hurdly/app/internal/routing"
+	"github.com/d1ys3nk0/hurdly/app/internal/selection"
 	box "github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
@@ -26,11 +27,14 @@ import (
 
 type portableDispatcher struct {
 	outbound.Adapter
-	router      *routing.Router
-	out         adapter.OutboundManager
-	connections adapter.ConnectionManager
-	pools       map[string]string
-	sources     map[string][]netip.Prefix
+	router       routing.Decider
+	selectors    map[string]*selection.Selector
+	onSelected   func(routing.Decision, string)
+	out          adapter.OutboundManager
+	connections  adapter.ConnectionManager
+	pools        map[string]string
+	sources      map[string][]netip.Prefix
+	inboundPools map[string]string
 }
 
 func (d *portableDispatcher) DialContext(context.Context, string, M.Socksaddr) (net.Conn, error) {
@@ -56,6 +60,31 @@ func (d *portableDispatcher) NewConnection(ctx context.Context, conn net.Conn, m
 	}
 
 	decision := d.router.Decide(m.Inbound, m.Destination.AddrString())
+	if decision.Action == "proxy" && decision.Pool != d.inboundPools[m.Inbound] {
+		_ = N.CloseOnHandshakeFailure(conn, close, errors.New("route unavailable"))
+		return
+	}
+	if decision.Action == "proxy" && d.selectors != nil {
+		selector := d.selectors[decision.Pool]
+		if selector == nil {
+			_ = N.CloseOnHandshakeFailure(conn, close, errors.New("route unavailable"))
+			return
+		}
+		candidate, err := selector.Select()
+		if err != nil {
+			_ = N.CloseOnHandshakeFailure(conn, close, errors.New("route unavailable"))
+			return
+		}
+		err = candidate.WithOutbound(func(target adapter.Outbound) {
+			d.connections.NewConnection(ctx, target, conn, m, close)
+		})
+		if err != nil {
+			_ = N.CloseOnHandshakeFailure(conn, close, errors.New("route unavailable"))
+		} else if d.onSelected != nil {
+			d.onSelected(decision, candidate.ID())
+		}
+		return
+	}
 	tag := ""
 	switch decision.Action {
 	case "direct":
@@ -124,10 +153,18 @@ func ValidatePortable(c *config.Config) error {
 	return nil
 }
 
-// StartPortable starts a portable configuration. poolExits is a snapshot supplied by
-// a qualifying pool owner; missing pools fail closed. Values are sing-box outbound
-// options and are never inferred from unqualified source candidates.
+// PortableOptions injects a live policy decider and observes outbound handoffs.
+type PortableOptions struct {
+	Decider    routing.Decider
+	OnSelected func(routing.Decision, string)
+}
+
+// StartPortable starts with caller-supplied static pool exits.
 func StartPortable(ctx context.Context, c *config.Config, poolExits map[string]json.RawMessage) (*box.Box, error) {
+	return startPortable(ctx, c, poolExits, nil, PortableOptions{})
+}
+
+func startPortable(ctx context.Context, c *config.Config, poolExits map[string]json.RawMessage, selectors map[string]*selection.Selector, options PortableOptions) (*box.Box, error) {
 	if err := ValidatePortable(c); err != nil {
 		return nil, err
 	}
@@ -135,10 +172,16 @@ func StartPortable(ctx context.Context, c *config.Config, poolExits map[string]j
 	if err != nil {
 		return nil, err
 	}
+	var decider routing.Decider = router
+	if options.Decider != nil {
+		decider = options.Decider
+	}
 	inbounds := make([]any, 0, len(c.Listeners))
 	sources := map[string][]netip.Prefix{}
+	inboundPools := map[string]string{}
 	hasTUN := false
 	for _, l := range c.Listeners {
+		inboundPools[l.Name] = l.Pool
 		if l.UDP {
 			return nil, errors.New("UDP is not supported by portable runtime yet")
 		}
@@ -221,7 +264,7 @@ func StartPortable(ctx context.Context, c *config.Config, poolExits map[string]j
 	}
 	registry := include.OutboundRegistry()
 	outbound.Register[struct{}](registry, "hurdly-dispatch", func(ctx context.Context, _ adapter.Router, _ log.ContextLogger, tag string, _ struct{}) (adapter.Outbound, error) {
-		return &portableDispatcher{Adapter: outbound.NewAdapter("hurdly-dispatch", tag, []string{N.NetworkTCP}, nil), router: router, out: service.FromContext[adapter.OutboundManager](ctx), connections: service.FromContext[adapter.ConnectionManager](ctx), pools: poolTags, sources: sources}, nil
+		return &portableDispatcher{Adapter: outbound.NewAdapter("hurdly-dispatch", tag, []string{N.NetworkTCP}, nil), router: decider, selectors: selectors, onSelected: options.OnSelected, out: service.FromContext[adapter.OutboundManager](ctx), connections: service.FromContext[adapter.ConnectionManager](ctx), pools: poolTags, sources: sources, inboundPools: inboundPools}, nil
 	})
 	ctx = box.Context(service.ExtendContext(ctx), include.InboundRegistry(), registry, include.EndpointRegistry(), include.DNSTransportRegistry(), include.ServiceRegistry(), include.CertificateProviderRegistry())
 	opts, err := singjson.UnmarshalExtendedContext[option.Options](ctx, data)
