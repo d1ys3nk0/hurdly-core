@@ -39,6 +39,7 @@ type Member struct {
 	Median time.Duration
 }
 type Snapshot struct {
+	Generation      uint64
 	State           State
 	Active, Reserve []Member
 	Complete        bool
@@ -53,11 +54,12 @@ func freshEvaluator(m *health.Monitor) evaluator {
 }
 
 type Pool struct {
-	mu       sync.RWMutex
-	snapshot Snapshot
-	running  bool
-	routes   map[string]*health.Route
-	profile  health.Profile
+	mu                   sync.RWMutex
+	snapshot             Snapshot
+	running              bool
+	routes               map[string]*health.Route
+	profile              health.Profile
+	minimum, activeLimit int
 }
 
 func (p *Pool) Snapshot() Snapshot {
@@ -71,7 +73,12 @@ func (p *Pool) Snapshot() Snapshot {
 	s.Reserve = append([]Member(nil), s.Reserve...)
 	return s
 }
-func (p *Pool) publish(s Snapshot) { p.mu.Lock(); p.snapshot = s; p.mu.Unlock() }
+func (p *Pool) publish(s Snapshot) {
+	p.mu.Lock()
+	s.Generation = p.snapshot.Generation + 1
+	p.snapshot = s
+	p.mu.Unlock()
+}
 
 // Round shares measurements among distinct pools in one survey wave.
 type Round struct {
@@ -156,6 +163,7 @@ func (p *Pool) survey(ctx context.Context, c Config, candidates []Candidate, eva
 		p.routes[n.Source.ID] = n.Route
 	}
 	p.profile = c.Profile
+	p.minimum, p.activeLimit = c.Minimum, c.ActiveLimit
 	p.mu.Unlock()
 	defer func() { p.mu.Lock(); p.running = false; p.mu.Unlock() }()
 	ordered := append([]Candidate(nil), candidates...)

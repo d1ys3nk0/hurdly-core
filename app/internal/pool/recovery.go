@@ -1,0 +1,114 @@
+package pool
+
+import (
+	"context"
+	"errors"
+	"reflect"
+	"sort"
+	"time"
+
+	"github.com/d1ys3nk0/hurdly/app/internal/candidateroute"
+	"github.com/d1ys3nk0/hurdly/app/internal/health"
+)
+
+// ReplaceLost removes confirmed lost active members and freshly checks reserves
+// before promotion. The caller must classify losses independently. Generation
+// binds that assessment to the snapshot from which it was made.
+func (p *Pool) ReplaceLost(ctx context.Context, c Config, bound []candidateroute.Candidate, generation uint64, lost []string) error {
+	p.mu.Lock()
+	if p.running || generation == 0 || p.snapshot.Generation != generation || !reflect.DeepEqual(p.profile, c.Profile) || p.minimum != c.Minimum || p.activeLimit != c.ActiveLimit || c.SurveyTimeout <= 0 || len(bound) != len(p.routes) {
+		p.mu.Unlock()
+		return errors.New("stale or incompatible pool transition")
+	}
+	lookup := make(map[string]candidateroute.Candidate, len(bound))
+	for i, b := range bound {
+		if !b.Open() || (i > 0 && !b.SameBatch(bound[0])) || p.routes[b.ID()] != b.Route() || lookup[b.ID()].ID() != "" {
+			p.mu.Unlock()
+			return errors.New("invalid candidate generation")
+		}
+		lookup[b.ID()] = b
+	}
+	removed := make(map[string]bool, len(lost))
+	for _, id := range lost {
+		found := false
+		for _, m := range p.snapshot.Active {
+			if m.ID == id {
+				found = true
+				break
+			}
+		}
+		if !found || removed[id] {
+			p.mu.Unlock()
+			return errors.New("lost member is not active")
+		}
+		removed[id] = true
+	}
+	if len(removed) == 0 {
+		p.mu.Unlock()
+		return errors.New("no lost members")
+	}
+	previous := p.snapshot
+	p.running = true
+	p.mu.Unlock()
+	defer func() { p.mu.Lock(); p.running = false; p.mu.Unlock() }()
+	ctx, cancel := context.WithTimeout(ctx, c.SurveyTimeout)
+	defer cancel()
+	active := make([]Member, 0, len(previous.Active))
+	for _, m := range previous.Active {
+		if !removed[m.ID] {
+			active = append(active, m)
+		}
+	}
+	reserve := make([]Member, 0, len(previous.Reserve))
+	monitor := new(health.Monitor)
+	for _, m := range previous.Reserve {
+		if len(active) >= c.ActiveLimit {
+			reserve = append(reserve, m)
+			continue
+		}
+		d, err := lookup[m.ID].Evaluate(ctx, c.Profile, monitor)
+		if err != nil {
+			return err
+		}
+		if d.Eligible {
+			durations := []time.Duration{}
+			for _, target := range d.Results {
+				for _, v := range target {
+					if v.OK {
+						durations = append(durations, v.Duration)
+					}
+				}
+			}
+			if len(durations) > 0 {
+				sort.Slice(durations, func(i, j int) bool { return durations[i] < durations[j] })
+				n := len(durations)
+				median := durations[n/2]
+				if n%2 == 0 {
+					median = durations[n/2-1] + (median-durations[n/2-1])/2
+				}
+				active = append(active, Member{ID: m.ID, Median: median})
+				continue
+			}
+		}
+		reserve = append(reserve, m)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, b := range bound {
+		if !b.Open() {
+			return errors.New("candidate batch closed")
+		}
+	}
+	if p.snapshot.Generation != generation {
+		return errors.New("stale pool transition")
+	}
+	state := Degraded
+	if len(active) >= c.Minimum {
+		state = Ready
+	}
+	p.snapshot = Snapshot{Generation: generation + 1, State: state, Active: active, Reserve: reserve, Complete: previous.Complete}
+	return nil
+}
