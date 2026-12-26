@@ -81,15 +81,33 @@ func TestPortableStreamsSurvivePartialRecovery(t *testing.T) {
 	}
 	defer rt.Close()
 	deadline := time.Now().Add(5 * time.Second)
-	var beforeA, beforeB = rt.pools["a"].pool.Snapshot(), rt.pools["b"].pool.Snapshot()
-	for len(beforeA.Active) != 5 || len(beforeA.Reserve) != 1 || len(beforeB.Active) != 1 {
+	beforeA, e := rt.Snapshot("a")
+	if e != nil {
+		t.Fatal(e)
+	}
+	beforeB, e := rt.Snapshot("b")
+	if e != nil {
+		t.Fatal(e)
+	}
+	for !beforeA.Complete || !beforeB.Complete || len(beforeA.Active) != 5 || len(beforeA.Reserve) != 1 || len(beforeB.Active) != 1 {
 		if time.Now().After(deadline) {
 			t.Fatal("qualification timed out")
 		}
 		time.Sleep(10 * time.Millisecond)
-		beforeA = rt.pools["a"].pool.Snapshot()
-		beforeB = rt.pools["b"].pool.Snapshot()
+		beforeA, e = rt.Snapshot("a")
+		if e != nil {
+			t.Fatal(e)
+		}
+		beforeB, e = rt.Snapshot("b")
+		if e != nil {
+			t.Fatal(e)
+		}
 	}
+	// Wait for the startup survey to release its mutation guard.
+	rt.surveys.Wait()
+	rt.mu.RLock()
+	rp := rt.pools["a"]
+	rt.mu.RUnlock()
 	tunnel := func(addr string) (net.Conn, *bufio.Reader) {
 		c, e := net.Dial("tcp", addr)
 		if e != nil {
@@ -128,7 +146,6 @@ func TestPortableStreamsSurvivePartialRecovery(t *testing.T) {
 			fail[i].Store(true)
 		}
 	}
-	rp := rt.pools["a"]
 	result, e := recovery.Recheck(context.Background(), rp.pool, rp.cfg, rp.candidates, recovery.Reference{})
 	if e != nil {
 		t.Fatal(e)
@@ -140,7 +157,10 @@ func TestPortableStreamsSurvivePartialRecovery(t *testing.T) {
 	if read(ca, ra) != firstA || read(cb, rb) != firstB {
 		t.Fatal("existing stream interrupted or retargeted")
 	}
-	afterB := rt.pools["b"].pool.Snapshot()
+	afterB, e := rt.Snapshot("b")
+	if e != nil {
+		t.Fatal(e)
+	}
 	if afterB.Active[0].ID != beforeB.Active[0].ID {
 		t.Fatal("other pool changed")
 	}
