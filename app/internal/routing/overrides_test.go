@@ -52,3 +52,51 @@ func TestOverridePersistenceAndRollback(t *testing.T) {
 		t.Fatalf("reload lost exception: %+v", got)
 	}
 }
+
+func TestWriteFailureLeavesActiveSnapshot(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "state")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	c := &config.Config{Policies: []config.Policy{{Name: "p"}}, Listeners: []config.Listener{{Name: "a", Policy: "p", Pool: "one"}}}
+	d, err := routing.NewDispatcher(c, filepath.Join(dir, "rules.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Update("p", []config.Rule{{Domain: "example.test", Action: "direct"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(dir, "rules.json")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Update("p", []config.Rule{{Domain: "example.test", Action: "block"}}); err == nil {
+		t.Fatal("write failure accepted")
+	}
+	if got := d.Decide("a", "example.test"); got.Action != "direct" {
+		t.Fatalf("failed update activated: %+v", got)
+	}
+}
+
+func TestConcurrentDecisionsAndUpdates(t *testing.T) {
+	c := &config.Config{Policies: []config.Policy{{Name: "p"}}, Listeners: []config.Listener{{Name: "a", Policy: "p", Pool: "one"}}}
+	d, err := routing.NewDispatcher(c, filepath.Join(t.TempDir(), "rules.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 1000; i++ {
+			d.Decide("a", "example.test")
+		}
+	}()
+	for i := 0; i < 10; i++ {
+		if err := d.Update("p", []config.Rule{{Domain: "example.test", Action: "direct"}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	<-done
+}
