@@ -81,6 +81,7 @@ func (p *Pool) Survey(ctx context.Context, c Config, candidates []Candidate, mon
 }
 
 func (p *Pool) survey(ctx context.Context, c Config, candidates []Candidate, evaluate evaluator) error {
+	c.Profile.Targets = append([]health.Target(nil), c.Profile.Targets...)
 	if c.Minimum < 1 || c.ActiveLimit < c.Minimum || c.Parallel < 1 || c.Parallel > 100 || c.SurveyTimeout <= 0 || evaluate == nil || health.ValidateProfile(c.Profile) != nil || len(candidates) > 4096 {
 		return errors.New("invalid pool configuration")
 	}

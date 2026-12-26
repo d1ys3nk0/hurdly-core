@@ -249,3 +249,31 @@ func TestRepeatSurveyRetainsAndRemoves(t *testing.T) {
 		})
 	}
 }
+
+func TestProfileMutationDoesNotRetainOldQualification(t *testing.T) {
+	p := new(Pool)
+	cfg := Config{Minimum: 1, ActiveLimit: 1, Parallel: 1, SurveyTimeout: time.Second, Profile: profile()}
+	n := []Candidate{{Source: source.Candidate{ID: "a"}, Route: new(health.Route)}}
+	ok := func(context.Context, *health.Route, health.Profile) (health.Decision, error) {
+		return health.Decision{Eligible: true, Results: [][]health.Measurement{{{OK: true, Duration: time.Millisecond}}}}, nil
+	}
+	if err := p.survey(context.Background(), cfg, n, ok); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Profile.Targets[0].Probe.Bytes = 2
+	started, release := make(chan struct{}), make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- p.survey(context.Background(), cfg, n, func(context.Context, *health.Route, health.Profile) (health.Decision, error) {
+			close(started)
+			<-release
+			return health.Decision{}, nil
+		})
+	}()
+	<-started
+	if s := p.Snapshot(); s.State == Ready {
+		t.Errorf("changed profile retained old qualification: %+v", s)
+	}
+	close(release)
+	<-done
+}
