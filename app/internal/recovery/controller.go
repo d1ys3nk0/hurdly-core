@@ -88,10 +88,8 @@ func recheck(ctx context.Context, p *pool.Pool, cfg pool.Config, bound []candida
 			valid[r.id] = true
 		}
 	}
-	if candidateCtx.Err() != nil {
-		return result, candidateCtx.Err()
-	}
-	result.Complete = attempted > 0 && len(decisions) == attempted
+	candidateErr := candidateCtx.Err()
+	result.Complete = candidateErr == nil && attempted > 0 && len(decisions) == attempted
 	allFailed := result.Complete
 	for _, d := range decisions {
 		if d.Eligible {
@@ -174,12 +172,15 @@ func recheck(ctx context.Context, p *pool.Pool, cfg pool.Config, bound []candida
 			result.Assessments[m.ID] = health.Healthy
 			continue
 		}
-		if corroborated(d, decisions, m.ID, cfg.Profile) {
+		if candidateErr == nil && corroborated(d, decisions, m.ID, cfg.Profile) {
 			result.Assessments[m.ID] = health.CandidatePathFailed
 			result.Lost = append(result.Lost, m.ID)
 		} else {
 			result.Assessments[m.ID] = health.Inconclusive
 		}
+	}
+	if candidateErr != nil {
+		return result, candidateErr
 	}
 	if len(result.Lost) > 0 {
 		if err := p.ReplaceLost(ctx, cfg, bound, snap.Generation, result.Lost); err != nil {
