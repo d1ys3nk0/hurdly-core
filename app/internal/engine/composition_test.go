@@ -506,3 +506,79 @@ func TestPortableLoadsSubscriptionsConcurrently(t *testing.T) {
 		}
 	}
 }
+
+func TestPortableCloseCancelsResurvey(t *testing.T) {
+	var block atomic.Bool
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+
+	exit := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, b, e := w.(http.Hijacker).Hijack()
+		if e != nil {
+			return
+		}
+		defer c.Close()
+		fmt.Fprint(c, "HTTP/1.1 200 Connection Established\r\n\r\n")
+		req, e := http.ReadRequest(bufio.NewReader(b))
+		if e != nil {
+			return
+		}
+		req.Body.Close()
+		if block.Load() {
+			entered <- struct{}{}
+			<-release
+		}
+		fmt.Fprint(c, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx")
+	}))
+	defer func() { close(release); exit.Close() }()
+	path := filepath.Join(t.TempDir(), "source")
+	if err := os.WriteFile(path, []byte(exit.URL), 0600); err != nil {
+		t.Fatal(err)
+	}
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := l.Addr().String()
+	l.Close()
+	cfg := &config.Config{Sources: []config.Source{{Name: "s", Path: path}}, HealthProfiles: []config.HealthProfile{{Name: "h", Rounds: 1, Successes: 1, Targets: []config.HealthTarget{{URL: "http://example.test/", Bytes: 1, TimeoutMS: 10000}}}}, Pools: []config.Pool{{Name: "p", Sources: []string{"s"}, HealthProfile: "h"}}, Policies: []config.Policy{{Name: "r"}}, Listeners: []config.Listener{{Name: "l", Type: "http", Listen: addr, Pool: "p", Policy: "r", AllowedSources: []string{"127.0.0.0/8"}}}}
+	rt, err := engine.StartPortableRuntime(context.Background(), cfg, engine.PortableOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		s, _ := rt.Snapshot("p")
+		if s.Complete {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("qualification timed out")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	block.Store(true)
+	done := make(chan error, 1)
+	go func() { done <- rt.Resurvey(context.Background(), "p") }()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("resurvey did not start")
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- rt.Close() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("close did not cancel resurvey")
+	}
+	if err := <-done; err == nil {
+		t.Fatal("resurvey unexpectedly succeeded")
+	}
+	if err := rt.Resurvey(context.Background(), "p"); err == nil {
+		t.Fatal("accepted resurvey after close")
+	}
+}

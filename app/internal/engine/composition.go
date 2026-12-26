@@ -25,6 +25,9 @@ type runtimePool struct {
 // PortableRuntime retains bound candidate engines for the lifetime of client flows.
 type PortableRuntime struct {
 	mu             sync.RWMutex
+	runtimeCtx     context.Context
+	closing        bool
+	controls       sync.WaitGroup
 	instance       *box.Box
 	batch          *candidateroute.Batch
 	pools          map[string]*runtimePool
@@ -46,7 +49,7 @@ func StartPortableRuntime(ctx context.Context, c *config.Config, options Portabl
 		return nil, err
 	}
 	runCtx, cancel := context.WithCancel(ctx)
-	r := &PortableRuntime{instance: instance, cancel: cancel, pools: map[string]*runtimePool{}}
+	r := &PortableRuntime{instance: instance, cancel: cancel, runtimeCtx: runCtx, pools: map[string]*runtimePool{}}
 	for _, p := range c.Pools {
 		r.pools[p.Name] = &runtimePool{pool: new(pool.Pool)}
 	}
@@ -205,33 +208,50 @@ func (r *PortableRuntime) Snapshot(name string) (pool.Snapshot, error) {
 	return p.pool.Snapshot(), nil
 }
 
+// control registers an operation before Close can begin waiting.
+func (r *PortableRuntime) control(ctx context.Context, name string) (context.Context, *runtimePool, func(), error) {
+	r.mu.Lock()
+	p := r.pools[name]
+	if r.closing || p == nil || p.selector == nil {
+		r.mu.Unlock()
+		return nil, nil, nil, errors.New("unknown or unavailable pool")
+	}
+	r.controls.Add(1)
+	operation, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(r.runtimeCtx, cancel)
+	r.mu.Unlock()
+	return operation, p, func() { stop(); cancel(); r.controls.Done() }, nil
+}
+
 // Pin freshly verifies the requested member before changing a manual pool.
 func (r *PortableRuntime) Pin(ctx context.Context, poolName, id string) error {
-	r.mu.RLock()
-	p := r.pools[poolName]
-	r.mu.RUnlock()
-	if p == nil || p.selector == nil {
-		return errors.New("unknown or unavailable pool")
+	operation, p, done, err := r.control(ctx, poolName)
+	if err != nil {
+		return err
 	}
-	return p.selector.Pin(ctx, id)
+	defer done()
+	return p.selector.Pin(operation, id)
 }
 
 // Resurvey refreshes a pool's measurements using its original bound routes.
 func (r *PortableRuntime) Resurvey(ctx context.Context, name string) error {
-	r.mu.RLock()
-	p := r.pools[name]
-	r.mu.RUnlock()
-	if p == nil || p.selector == nil {
-		return errors.New("unknown or unavailable pool")
+	operation, p, done, err := r.control(ctx, name)
+	if err != nil {
+		return err
 	}
-	return p.pool.Survey(ctx, p.cfg, p.candidates)
+	defer done()
+	return p.pool.Survey(operation, p.cfg, p.candidates)
 }
 func (r *PortableRuntime) Close() error {
 	r.once.Do(func() {
+		r.mu.Lock()
+		r.closing = true
 		if r.cancel != nil {
 			r.cancel()
 		}
+		r.mu.Unlock()
 		r.surveys.Wait()
+		r.controls.Wait()
 		r.closeErr = r.instance.Close()
 		if r.batch != nil {
 			if err := r.batch.Close(); r.closeErr == nil {
