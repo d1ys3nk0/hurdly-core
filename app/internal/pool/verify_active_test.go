@@ -53,6 +53,17 @@ func TestVerifyActiveUsesFreshAdmittedProfile(t *testing.T) {
 	if e = p.VerifyActive(context.Background(), c); e != nil {
 		t.Fatal(e)
 	}
+	proof, e := p.PrepareActive(context.Background(), c)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = p.Survey(context.Background(), cfg, batch.Candidates()); e != nil {
+		t.Fatal(e)
+	}
+	committed := false
+	if e = proof.Commit(func() { committed = true }); e == nil || committed {
+		t.Fatal("stale proof committed")
+	}
 	fail.Store(true)
 	if e = p.VerifyActive(context.Background(), c); e == nil {
 		t.Fatal("stale success accepted")
@@ -62,6 +73,17 @@ func TestVerifyActiveUsesFreshAdmittedProfile(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer second.Close()
+	fail.Store(false)
+	proof, e = p.PrepareActive(context.Background(), c)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = batch.Close(); e != nil {
+		t.Fatal(e)
+	}
+	if e = proof.Commit(func() { committed = true }); e == nil || committed {
+		t.Fatal("closed candidate committed")
+	}
 	if e = p.VerifyActive(context.Background(), second.Candidates()[0]); e == nil {
 		t.Fatal("wrong generation accepted")
 	}

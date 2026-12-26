@@ -121,12 +121,15 @@ func (s *Selector) Pin(ctx context.Context, id string) error {
 	if !ok || !c.Open() {
 		return ErrUnavailable
 	}
-	if err := s.pool.VerifyActive(ctx, c); err != nil {
+	proof, err := s.pool.PrepareActive(ctx, c)
+	if err != nil {
 		return ErrUnavailable
 	}
 	s.mu.Lock()
-	s.current = id
-	s.mu.Unlock()
+	defer s.mu.Unlock()
+	if err := proof.Commit(func() { s.current = id }); err != nil {
+		return ErrUnavailable
+	}
 	return nil
 }
 
