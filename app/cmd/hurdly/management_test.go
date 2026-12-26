@@ -333,3 +333,79 @@ func TestOverrideUnavailableWithoutStatePath(t *testing.T) {
 		t.Fatalf("update %v", err)
 	}
 }
+
+func TestBlockedFlowVisibleToAuthenticatedStatusAndReconnect(t *testing.T) {
+	free := func() string {
+		l, e := net.Listen("tcp4", "127.0.0.1:0")
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer l.Close()
+		return l.Addr().String()
+	}
+	proxyAddr, controlAddr := free(), free()
+	dir := t.TempDir()
+	token := strings.Repeat("t", 32)
+	tokenFile := filepath.Join(dir, "token")
+	if e := os.WriteFile(tokenFile, []byte(token), 0600); e != nil {
+		t.Fatal(e)
+	}
+	t.Setenv("HURDLY_CONTROL_TOKEN_FILE", tokenFile)
+	t.Setenv("HURDLY_CONTROL_ADDRESS", controlAddr)
+	path := filepath.Join(dir, "config.json")
+	data := fmt.Sprintf(`{"sources":[{"name":"s","path":"missing"}],"health_profiles":[{"name":"h","rounds":1,"successes":1}],"pools":[{"name":"p","sources":["s"],"health_profile":"h"}],"policies":[{"name":"r"}],"listeners":[{"name":"l","type":"http","listen":%q,"pool":"p","policy":"r","allowed_sources":["127.0.0.0/8"]}]}`, proxyAddr)
+	if e := os.WriteFile(path, []byte(data), 0600); e != nil {
+		t.Fatal(e)
+	}
+	cfg, e := config.Load(path)
+	if e != nil {
+		t.Fatal(e)
+	}
+	rt, stop, e := startManaged(context.Background(), path, cfg)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer rt.Close()
+	defer stop()
+	client, e := management.NewClient(controlAddr, token)
+	if e != nil {
+		t.Fatal(e)
+	}
+	fetch := func(path string) *http.Response {
+		resp, e := client.Do(context.Background(), "GET", path, nil)
+		if e != nil {
+			t.Fatal(e)
+		}
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: %s", path, resp.Status)
+		}
+		return resp
+	}
+	stream := fetch("/v1/events")
+	var first management.Event
+	if e = json.NewDecoder(stream.Body).Decode(&first); e != nil || first.Type != "snapshot" {
+		t.Fatalf("initial event: %+v %v", first, e)
+	}
+	stream.Body.Close()
+	proxy := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(&url.URL{Scheme: "http", Host: proxyAddr})}, Timeout: time.Second}
+	response, _ := proxy.Get("http://private.example.test/")
+	if response != nil {
+		response.Body.Close()
+	}
+	status := fetch("/v1/status")
+	var snapshot management.Snapshot
+	e = json.NewDecoder(status.Body).Decode(&snapshot)
+	status.Body.Close()
+	if e != nil {
+		t.Fatal(e)
+	}
+	if snapshot.BlockedReasons["pool_unavailable"]+snapshot.BlockedReasons["generation_unavailable"] != 1 {
+		t.Fatalf("blocked: %+v", snapshot.BlockedReasons)
+	}
+	reconnect := fetch("/v1/events")
+	defer reconnect.Body.Close()
+	var event management.Event
+	if e = json.NewDecoder(reconnect.Body).Decode(&event); e != nil || event.Snapshot == nil || event.Snapshot.BlockedReasons["pool_unavailable"]+event.Snapshot.BlockedReasons["generation_unavailable"] != 1 {
+		t.Fatalf("reconnect: %+v %v", event, e)
+	}
+}
