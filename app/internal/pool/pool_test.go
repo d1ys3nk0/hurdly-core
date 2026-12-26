@@ -314,7 +314,7 @@ func TestRealHealthMultiRoundMedianRanking(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := p.Snapshot()
-	if s.State != Ready || len(s.Active) != 1 || s.Active[0].ID != "a" || len(s.Reserve) != 1 || s.Reserve[0].ID != "b" || a.calls.Load() != 3 || b.calls.Load() != 3 {
+	if s.State != Ready || len(s.Active) != 1 || s.Active[0].ID != "a" || len(s.Reserve) != 1 || s.Reserve[0].ID != "b" || s.Active[0].ProbeSuccesses != 3 || s.Active[0].ProbeAttempts != 3 || a.calls.Load() != 3 || b.calls.Load() != 3 {
 		t.Fatalf("actual health median: %+v calls %d %d", s, a.calls.Load(), b.calls.Load())
 	}
 }

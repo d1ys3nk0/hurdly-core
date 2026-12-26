@@ -72,7 +72,8 @@ func (p *Pool) Readmit(ctx context.Context, c Config, candidate candidateroute.C
 	if reserveIndex >= 0 {
 		p.snapshot.Reserve = append(p.snapshot.Reserve[:reserveIndex], p.snapshot.Reserve[reserveIndex+1:]...)
 	}
-	m := Member{ID: candidate.ID(), Median: median}
+	successes, attempts := probeCounts(d)
+	m := Member{ID: candidate.ID(), Median: median, ProbeSuccesses: successes, ProbeAttempts: attempts}
 	if len(p.snapshot.Active) < c.ActiveLimit {
 		p.snapshot.Active = append(p.snapshot.Active, m)
 	} else {

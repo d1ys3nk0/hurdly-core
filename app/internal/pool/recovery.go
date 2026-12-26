@@ -95,7 +95,8 @@ func (p *Pool) ReplaceLost(ctx context.Context, c Config, bound []candidateroute
 				if n%2 == 0 {
 					median = durations[n/2-1] + (median-durations[n/2-1])/2
 				}
-				active = append(active, Member{ID: m.ID, Median: median})
+				successes, attempts := probeCounts(d)
+				active = append(active, Member{ID: m.ID, Median: median, ProbeSuccesses: successes, ProbeAttempts: attempts})
 				continue
 			}
 		}

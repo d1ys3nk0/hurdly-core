@@ -37,6 +37,8 @@ type Config struct {
 type Member struct {
 	ID     string
 	Median time.Duration
+	// ProbeSuccesses and ProbeAttempts count all completed target rounds in the latest qualification.
+	ProbeSuccesses, ProbeAttempts int
 }
 type Snapshot struct {
 	Generation      uint64
@@ -206,7 +208,8 @@ func (p *Pool) survey(ctx context.Context, c Config, candidates []Candidate, eva
 						a, b := durations[len(durations)/2-1], median
 						median = a + (b-a)/2
 					}
-					results <- result{member: Member{n.Source.ID, median}, id: n.Source.ID, eligible: true}
+					successes, attempts := probeCounts(d)
+					results <- result{member: Member{ID: n.Source.ID, Median: median, ProbeSuccesses: successes, ProbeAttempts: attempts}, id: n.Source.ID, eligible: true}
 				} else {
 					results <- result{id: n.Source.ID}
 				}
@@ -284,4 +287,17 @@ func (p *Pool) survey(ctx context.Context, c Config, candidates []Candidate, eva
 		return ctx.Err()
 	}
 	return nil
+}
+
+// probeCounts includes required and optional targets from the same completed evaluation.
+func probeCounts(d health.Decision) (successes, attempts int) {
+	for _, target := range d.Results {
+		for _, measurement := range target {
+			attempts++
+			if measurement.OK {
+				successes++
+			}
+		}
+	}
+	return
 }
