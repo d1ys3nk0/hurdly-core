@@ -22,6 +22,7 @@ import (
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/service"
+	"golang.org/x/net/proxy"
 )
 
 type event struct {
@@ -142,8 +143,9 @@ func TestConcurrentHTTPFlows(t *testing.T) {
 	ah, ap, _ := net.SplitHostPort(a)
 	bh, bp, _ := net.SplitHostPort(b)
 	listen := port(t)
+	socksPort := port(t)
 	missing := port(t)
-	cfg := fmt.Sprintf(`{"log":{"disabled":true},"inbounds":[{"type":"http","tag":"http-in","listen":"127.0.0.1","listen_port":%d,"users":[{"username":"alice","password":"pw"},{"username":"bob","password":"pw"},{"username":"carol","password":"pw"}]}],"outbounds":[{"type":"proof","tag":"dispatch"},{"type":"http","tag":"exit-a","server":%q,"server_port":%s},{"type":"http","tag":"exit-b","server":%q,"server_port":%s},{"type":"http","tag":"exit-c","server":"127.0.0.1","server_port":%d}]}`, listen, ah, ap, bh, bp, missing)
+	cfg := fmt.Sprintf(`{"log":{"disabled":true},"inbounds":[{"type":"http","tag":"http-in","listen":"127.0.0.1","listen_port":%d,"users":[{"username":"alice","password":"pw"},{"username":"bob","password":"pw"},{"username":"carol","password":"pw"}]},{"type":"socks","tag":"socks-in","listen":"127.0.0.1","listen_port":%d,"users":[{"username":"bob","password":"pw"}]}],"outbounds":[{"type":"proof","tag":"dispatch"},{"type":"http","tag":"exit-a","server":%q,"server_port":%s},{"type":"http","tag":"exit-b","server":%q,"server_port":%s},{"type":"http","tag":"exit-c","server":"127.0.0.1","server_port":%d}]}`, listen, socksPort, ah, ap, bh, bp, missing)
 	events := make(chan event, 16)
 	registry := include.OutboundRegistry()
 	outbound.Register[struct{}](registry, "proof", func(ctx context.Context, _ adapter.Router, _ log.ContextLogger, tag string, _ struct{}) (adapter.Outbound, error) {
@@ -179,6 +181,27 @@ func TestConcurrentHTTPFlows(t *testing.T) {
 	}
 	if e1.metadata.User != "alice" || e2.metadata.User != "bob" || e1.exit != "exit-a" || e2.exit != "exit-b" {
 		t.Fatalf("wrong assignments: %+v %+v", e1, e2)
+	}
+	// A SOCKS flow uses the same per-flow dispatcher while both HTTP streams live.
+	dialer, err := proxy.SOCKS5("tcp", fmt.Sprintf("127.0.0.1:%d", socksPort), &proxy.Auth{User: "bob", Password: "pw"}, &net.Dialer{Timeout: 3 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	socks, err := dialer.Dial("tcp", "example.test:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer socks.Close()
+	socks.SetDeadline(time.Now().Add(10 * time.Second))
+	socksEvent := next(t, events)
+	if socksEvent.metadata.Inbound != "socks-in" || socksEvent.metadata.User != "bob" || socksEvent.exit != "exit-b" {
+		t.Fatalf("SOCKS metadata: %+v", socksEvent)
+	}
+	exchange(t, socks, "b")
+	exchange(t, c1, "a")
+	socks.Close()
+	if x := next(t, events); !x.closed || x.metadata.Inbound != "socks-in" {
+		t.Fatalf("SOCKS close: %+v", x)
 	}
 	// A failed upstream dial must still invoke the per-flow completion callback.
 	failed, err := net.DialTimeout("tcp", addr, 3*time.Second)
