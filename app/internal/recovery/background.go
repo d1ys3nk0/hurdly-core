@@ -93,18 +93,23 @@ func (c *Controller) Step(ctx context.Context) error {
 	} else {
 		c.failedRounds = 0
 	}
+	readmitCtx, readmitCancel := context.WithTimeout(ctx, c.cfg.SurveyTimeout)
+	defer readmitCancel()
 	for _, candidate := range c.bound {
+		if err := readmitCtx.Err(); err != nil {
+			return err
+		}
 		due, ok := c.quarantine[candidate.ID()]
 		if !ok || time.Now().Before(due) {
 			continue
 		}
-		err = c.pool.Readmit(ctx, c.cfg, candidate, c.pool.Snapshot().Generation)
+		err = c.pool.Readmit(readmitCtx, c.cfg, candidate, c.pool.Snapshot().Generation)
 		if err == nil {
 			delete(c.quarantine, candidate.ID())
 		} else {
 			c.quarantine[candidate.ID()] = time.Now().Add(c.cooldown)
-			if ctx.Err() != nil {
-				return ctx.Err()
+			if readmitCtx.Err() != nil {
+				return readmitCtx.Err()
 			}
 		}
 	}
@@ -112,6 +117,9 @@ func (c *Controller) Step(ctx context.Context) error {
 	// filling a vacancy, without disturbing retained active members.
 	snapshot := c.pool.Snapshot()
 	for _, m := range snapshot.Reserve {
+		if err := readmitCtx.Err(); err != nil {
+			return err
+		}
 		if len(c.pool.Snapshot().Active) >= c.cfg.ActiveLimit {
 			break
 		}
@@ -120,10 +128,10 @@ func (c *Controller) Step(ctx context.Context) error {
 		}
 		for _, candidate := range c.bound {
 			if candidate.ID() == m.ID {
-				if err := c.pool.Readmit(ctx, c.cfg, candidate, c.pool.Snapshot().Generation); err != nil {
+				if err := c.pool.Readmit(readmitCtx, c.cfg, candidate, c.pool.Snapshot().Generation); err != nil {
 					c.quarantine[m.ID] = time.Now().Add(c.cooldown)
-					if ctx.Err() != nil {
-						return ctx.Err()
+					if readmitCtx.Err() != nil {
+						return readmitCtx.Err()
 					}
 				}
 				break
