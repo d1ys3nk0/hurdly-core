@@ -142,7 +142,11 @@ func startUnavailable(ctx context.Context, c *config.Config, options PortableOpt
 	if err != nil {
 		return nil, err
 	}
-	return &PortableRuntime{instance: instance, pools: map[string]*runtimePool{}, sourceFailures: failures}, nil
+	pools := make(map[string]*runtimePool, len(c.Pools))
+	for _, configured := range c.Pools {
+		pools[configured.Name] = &runtimePool{pool: new(pool.Pool)}
+	}
+	return &PortableRuntime{instance: instance, pools: pools, sourceFailures: failures}, nil
 }
 
 // SourceFailures counts inputs unavailable at startup without exposing source values.
@@ -160,8 +164,8 @@ func (r *PortableRuntime) Snapshot(name string) (pool.Snapshot, error) {
 // Pin freshly verifies the requested member before changing a manual pool.
 func (r *PortableRuntime) Pin(ctx context.Context, poolName, id string) error {
 	p := r.pools[poolName]
-	if p == nil {
-		return errors.New("unknown pool")
+	if p == nil || p.selector == nil {
+		return errors.New("unknown or unavailable pool")
 	}
 	return p.selector.Pin(ctx, id)
 }
@@ -169,8 +173,8 @@ func (r *PortableRuntime) Pin(ctx context.Context, poolName, id string) error {
 // Resurvey refreshes a pool's measurements using its original bound routes.
 func (r *PortableRuntime) Resurvey(ctx context.Context, name string) error {
 	p := r.pools[name]
-	if p == nil {
-		return errors.New("unknown pool")
+	if p == nil || p.selector == nil {
+		return errors.New("unknown or unavailable pool")
 	}
 	return p.pool.Survey(ctx, p.cfg, p.candidates)
 }
