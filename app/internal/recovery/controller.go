@@ -4,6 +4,7 @@ package recovery
 import (
 	"context"
 	"errors"
+	"sync"
 
 	"github.com/d1ys3nk0/hurdly/app/internal/candidateroute"
 	"github.com/d1ys3nk0/hurdly/app/internal/health"
@@ -33,29 +34,62 @@ func Recheck(ctx context.Context, p *pool.Pool, cfg pool.Config, bound []candida
 
 func recheck(ctx context.Context, p *pool.Pool, cfg pool.Config, bound []candidateroute.Candidate, ref Reference, skip map[string]bool) (Result, error) {
 	result := Result{Assessments: make(map[string]health.Assessment)}
-	if p == nil || cfg.SurveyTimeout <= 0 || health.ValidateProfile(cfg.Profile) != nil || (ref.Enabled && ref.Route == nil) {
+	if p == nil || cfg.SurveyTimeout <= 0 || cfg.Parallel < 1 || cfg.Parallel > 100 || health.ValidateProfile(cfg.Profile) != nil || (ref.Enabled && ref.Route == nil) {
 		return result, errors.New("invalid recovery configuration")
 	}
-	ctx, cancel := context.WithTimeout(ctx, cfg.SurveyTimeout)
+	candidateCtx, cancel := context.WithTimeout(ctx, cfg.SurveyTimeout)
 	defer cancel()
 	snap := p.Snapshot()
 	monitor := new(health.Monitor)
 	decisions := make(map[string]health.Decision, len(bound))
 	valid := make(map[string]bool, len(bound))
+	type candidateResult struct {
+		id       string
+		decision health.Decision
+		err      error
+	}
+	jobs := make(chan candidateroute.Candidate)
+	results := make(chan candidateResult, len(bound))
+	var wg sync.WaitGroup
+	for i := 0; i < cfg.Parallel; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for c := range jobs {
+				d, err := c.Evaluate(candidateCtx, cfg.Profile, monitor)
+				results <- candidateResult{c.ID(), d, err}
+			}
+		}()
+	}
 	attempted := 0
 	for _, c := range bound {
-		if skip[c.ID()] {
-			continue
+		if !skip[c.ID()] {
+			attempted++
 		}
-		attempted++
-		d, err := c.Evaluate(ctx, cfg.Profile, monitor)
-		if err == nil {
-			decisions[c.ID()] = d
-			valid[c.ID()] = true
+	}
+	go func() {
+		defer close(jobs)
+		for _, c := range bound {
+			if skip[c.ID()] {
+				continue
+			}
+			select {
+			case jobs <- c:
+			case <-candidateCtx.Done():
+				return
+			}
 		}
-		if ctx.Err() != nil {
-			return result, ctx.Err()
+	}()
+	wg.Wait()
+	close(results)
+	for r := range results {
+		if r.err == nil {
+			decisions[r.id] = r.decision
+			valid[r.id] = true
 		}
+	}
+	if candidateCtx.Err() != nil {
+		return result, candidateCtx.Err()
 	}
 	result.Complete = attempted > 0 && len(decisions) == attempted
 	allFailed := result.Complete
@@ -67,12 +101,15 @@ func recheck(ctx context.Context, p *pool.Pool, cfg pool.Config, bound []candida
 	}
 	result.AllFailed = allFailed
 	if ref.Enabled && allFailed {
-		d, err := new(health.Monitor).Evaluate(ctx, ref.Route, cfg.Profile, 0)
+		refCtx, refCancel := context.WithTimeout(ctx, cfg.SurveyTimeout)
+		d, err := new(health.Monitor).Evaluate(refCtx, ref.Route, cfg.Profile, 0)
+		refErr := refCtx.Err()
+		refCancel()
 		if err == nil {
 			result.Reference = &d
 		}
-		if ctx.Err() != nil {
-			return result, ctx.Err()
+		if refErr != nil {
+			return result, refErr
 		}
 	}
 	for _, m := range snap.Active {
