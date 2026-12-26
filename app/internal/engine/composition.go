@@ -57,6 +57,12 @@ func StartPortableRuntime(ctx context.Context, c *config.Config, options Portabl
 
 func (r *PortableRuntime) prepare(ctx context.Context, c *config.Config, registry *selectorRegistry) {
 	// Bound concurrent imports; all pools share the resulting candidate batch.
+	if len(c.Sources) > 128 {
+		r.mu.Lock()
+		r.sourceFailures = len(c.Sources)
+		r.mu.Unlock()
+		return
+	}
 	type result struct {
 		nodes []source.Candidate
 		err   error
