@@ -18,7 +18,7 @@ The image was built using `docker build -t hurdly23udp6d51:fixture --build-arg R
 
 ## Guest loopback publication
 
-A separate disposable Ubuntu guest with native Docker 29.1.3 loaded that image using `docker save` and `docker load`. Its image ID was `sha256:f99876c348666dbdaab03aaa252a638cb9889e36ec6dd250bfc9815a6cb1bade`; both root filesystem layer digests and revision labels matched the source image. Docker did not assign published ports to the internal-only bridge. The gateway was therefore attached to Docker's ordinary bridge for loopback publication and to the internal fixture bridge for the origin and upstream. The origin and upstream remained solely on the internal bridge. No external traffic was generated.
+A separate disposable Ubuntu guest with native Docker 29.1.3 loaded that image using `docker save` and `docker load`. The loaded image ID was `sha256:f99876c348666dbdaab03aaa252a638cb9889e36ec6dd250bfc9815a6cb1bade`; its root filesystem layer digests and revision label were recorded independently. Docker did not assign published ports to the internal-only bridge. The gateway was therefore attached to Docker's ordinary bridge for loopback publication and to the internal fixture bridge for the origin and upstream. The origin and upstream remained solely on the internal bridge. No external traffic was generated.
 
 Guest-local connections to `127.0.0.1:18080` and `127.0.0.1:11080` returned distinct forwarding, CONNECT, and SOCKS TCP markers. Two simultaneously open SOCKS UDP associations echoed different markers through published `127.0.0.1:30000` and `:30001`; a separate sequential test demonstrated reuse of port 30000 after closing its control connection. Authenticated `hurdly status` reported `running: true`, pool `ready: true`, server `available: true`, and `source_failures: 0`. Its `blocked_reasons.pool_unavailable` counter was 1 from an earlier startup attempt and is not a current readiness state. A separate same-image watchdog reported `success` and HTTP 200; with the gateway stopped it reported `failed` and exited 1. Starting the gateway again restored all four transfer types and relay reuse. That restart used the still-present source file; the separate cached subscription test is described below. The guest loopback test does not establish reachability from the Mac host or another machine.
 
@@ -157,3 +157,83 @@ s.serve_forever()
 ```
 
 Start the feed with `docker run -d --name h23-feed --network hurdly23udp6d51 --ip 172.30.94.5 -v "$PWD/feed:/feed:ro" python:3.12-alpine python /feed/server.py`. Add `-e HURDLY_SOURCE_STATE_FILE=/state/sources.json -e SSL_CERT_FILE=/config/feed/cert.pem -v "$PWD/state:/state"` to the gateway command above. After verifying initial readiness and the state file, stop the gateway, stop the feed, start the gateway again, inspect fresh upstream health connections and rerun the client and status commands. Remove `h23-feed` with the other named fixture containers during cleanup.
+
+## Replay of watchdog and cached restart
+
+The commands below are reconstructed from the executed fixture commands and observations; they were not rerun as a single script after the guest was removed. Run them in a shell with `set -e` so a failed assertion stops the replay. Use the guest-local published fixture above, its synthetic `client.py` modified for ports 18080 and 11080, and its running `h23-origin`, `h23-upstream`, and `h23-gateway`. Run these before the cleanup commands above. All addresses, tokens and certificate material in this fixture are synthetic. The commands require a disposable Linux host with Python 3, OpenSSL and Docker; they make no claim about another host's network.
+
+First check the watchdog with the existing gateway running, stop the gateway, check the failure, then start it again. The assertions require success with HTTP 200 and exit 0, followed by `failed` and exit 1. The watchdog is a separate container and does not restart the gateway:
+
+```sh
+watchdog() {
+  $D run --rm --network hurdly23udp6d51 --read-only \
+    --tmpfs /tmp:uid=65532,gid=65532 --cap-drop ALL \
+    hurdly23udp6d51:fixture watchdog -once \
+    -proxy http://172.30.94.4:8080 -target http://172.30.94.2:8090/health \
+    -timeout 4s -expected-bytes 2 -status-file /tmp/status.json
+}
+watchdog > watchdog-success.json
+python3 -c 'import json; d=json.load(open("watchdog-success.json")); assert d["result"] == "success" and d["status_code"] == 200'
+$D stop -t 1 h23-gateway
+watchdog > watchdog-failed.json && rc=0 || rc=$?
+test "$rc" -eq 1
+python3 -c 'import json; assert json.load(open("watchdog-failed.json"))["result"] == "failed"'
+$D start h23-gateway
+python3 client.py
+```
+
+For the cached restart, create the `state`, `feed`, certificate and `feed/server.py` shown above while the inline `source.txt` still contains the SOCKS URL. The `cp source.txt feed/sub` step must precede replacing `source.txt` with the HTTPS URL. Start the publisher, then recreate the gateway with the CA and state mounts; the source URL remains unchanged across its later restart:
+
+```sh
+$D run -d --name h23-feed --network hurdly23udp6d51 --ip 172.30.94.5 \
+  -v "$PWD/feed:/feed:ro" python:3.12-alpine python /feed/server.py
+feed_ready=0
+for attempt in $(seq 1 30); do
+  if $D exec h23-feed python -c 'import socket; socket.create_connection(("127.0.0.1", 8443), 1).close()'; then feed_ready=1; break; fi
+  sleep 1
+done
+test "$feed_ready" -eq 1
+$D rm -f h23-gateway
+$D run -d --name h23-gateway --network bridge --read-only --cap-drop ALL \
+  -e HURDLY_CONTROL_TOKEN_FILE=/config/token \
+  -e HURDLY_SOURCE_STATE_FILE=/state/sources.json \
+  -e SSL_CERT_FILE=/config/feed/cert.pem \
+  -v "$PWD:/config:ro" -v "$PWD/state:/state" \
+  -p 127.0.0.1:18080:8080/tcp -p 127.0.0.1:11080:1080/tcp \
+  -p 127.0.0.1:30000-30001:30000-30001/udp \
+  hurdly23udp6d51:fixture run /config/config.json
+$D network connect --ip 172.30.94.4 hurdly23udp6d51 h23-gateway
+$D restart -t 1 h23-gateway
+python3 client.py
+$D exec h23-gateway /hurdly status > status-before.json
+python3 -c 'import json; d=json.load(open("status-before.json")); assert d["running"] and d["source_failures"] == 0 and d["pools"][0]["ready"] and d["servers"][0]["available"]'
+test -f state/sources.json
+python3 -c 'import os,stat; s=os.stat("state/sources.json"); assert s.st_uid == 65532 and stat.S_IMODE(s.st_mode) == 0o600'
+```
+
+After the successful first run, stop the gateway and only the feed. Keep the upstream and origin running. Record a log boundary after both stops; poll authenticated status for at most 30 seconds. Before running any client transfer, assert that the new upstream log contains both TCP and UDP health connections to the controlled origin. These log assertions distinguish fresh probes from the later transfers. Then assert the restored member is ready despite the source failure and repeat the marker transfers:
+
+```sh
+$D stop -t 5 h23-gateway
+$D stop -t 2 h23-feed
+before=$($D logs h23-upstream 2>&1 | wc -l | tr -d ' ')
+$D start h23-gateway
+ready=0
+for attempt in $(seq 1 30); do
+  if $D exec h23-gateway /hurdly status > status-after.json 2>/dev/null &&
+     python3 -c 'import json; d=json.load(open("status-after.json")); assert d["running"] and d["source_failures"] == 1 and d["pools"][0]["ready"] and d["servers"][0]["available"]'; then
+    ready=1
+    break
+  fi
+  sleep 1
+done
+test "$ready" -eq 1
+$D logs h23-upstream 2>&1 | tail -n "+$((before + 1))" > fresh-upstream.log
+grep -q 'inbound connection to 172\.30\.94\.2:8090' fresh-upstream.log
+grep -q 'inbound packet connection to 172\.30\.94\.2:8090' fresh-upstream.log
+python3 client.py
+$D rm -f h23-gateway h23-upstream h23-origin h23-feed
+$D network rm hurdly23udp6d51
+```
+
+The original observed status after the feed outage had one source failure, a ready pool and an available server. The original upstream log showed fresh TCP and UDP origin connections after gateway startup; the client then returned its distinct HTTP, CONNECT, SOCKS TCP and UDP markers. The replay's log-boundary and JSON assertions make those observations explicit; their combined script was not independently executed.
