@@ -98,6 +98,7 @@ func recheck(ctx context.Context, p *pool.Pool, cfg pool.Config, bound []candida
 		}
 	}
 	result.AllFailed = allFailed
+	var confirmationErr error
 	if ref.Enabled && allFailed {
 		confirmCtx, confirmCancel := context.WithTimeout(ctx, cfg.SurveyTimeout)
 		type refResult struct {
@@ -154,7 +155,8 @@ func recheck(ctx context.Context, p *pool.Pool, cfg pool.Config, bound []candida
 		confirmCancel()
 		result.AllFailed = false
 		if phaseErr != nil {
-			return result, phaseErr
+			confirmationErr = phaseErr
+			result.Complete = false
 		}
 		if rr.err == nil {
 			result.Reference = &rr.d
@@ -181,6 +183,9 @@ func recheck(ctx context.Context, p *pool.Pool, cfg pool.Config, bound []candida
 	}
 	if candidateErr != nil {
 		return result, candidateErr
+	}
+	if confirmationErr != nil {
+		return result, confirmationErr
 	}
 	if len(result.Lost) > 0 {
 		if err := p.ReplaceLost(ctx, cfg, bound, snap.Generation, result.Lost); err != nil {
