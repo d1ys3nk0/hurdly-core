@@ -1,0 +1,18 @@
+---
+
+version: '3'
+
+tasks:
+  build:
+    desc: Build the Hurdly command
+    cmds:
+      - go build -o bin/hurdly ./cmd/hurdly
+  test:
+    desc: Run application tests
+    cmds:
+      - go test ./...
+  check:
+    desc: Build and test the application
+    cmds:
+      - task: build
+      - task: test
