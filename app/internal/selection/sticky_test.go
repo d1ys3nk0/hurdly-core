@@ -83,6 +83,28 @@ func TestStickyFailureExpiryAndConcurrency(t *testing.T) {
 		if a.ID() != b.ID() {
 			t.Fatalf("%s normalization changed assignment", mode)
 		}
+		third := second
+		if mode == "destination" || mode == "source-ip-destination" {
+			third.Destination = "other.test"
+		} else {
+			third.Source = netip.MustParseAddr("192.0.2.2")
+		}
+		c, release, err := sel.AcquireFlow(third)
+		if err != nil {
+			t.Fatal(err)
+		}
+		release()
+		if c.ID() == a.ID() {
+			t.Fatalf("%s distinct key did not get independent assignment", mode)
+		}
+		again, release, err := sel.AcquireFlow(second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		release()
+		if again.ID() != a.ID() {
+			t.Fatalf("%s reconnect changed assignment", mode)
+		}
 		if _, _, err := sel.AcquireFlow(selection.Flow{}); err == nil {
 			t.Fatalf("%s accepted missing key", mode)
 		}
