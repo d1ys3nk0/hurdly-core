@@ -1,0 +1,156 @@
+package pool
+
+import (
+	"bufio"
+	"context"
+	"github.com/d1ys3nk0/hurdly/app/internal/health"
+	"github.com/d1ys3nk0/hurdly/app/internal/source"
+	"github.com/sagernet/sing-box/adapter"
+	M "github.com/sagernet/sing/common/metadata"
+	"io"
+	"net"
+	"net/http"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func profile() health.Profile {
+	return health.Profile{Name: "test", Rounds: 1, Successes: 1, Targets: []health.Target{{Required: true, Probe: health.Probe{URL: "http://example.test", Status: 200, Bytes: 1, Timeout: time.Second}}}}
+}
+func TestProgressiveAndFullAreIndependent(t *testing.T) {
+	c := Config{Minimum: 1, ActiveLimit: 1, Parallel: 2, SurveyTimeout: time.Second, Profile: profile()}
+	slow := make(chan struct{})
+	started := make(chan struct{}, 2)
+	r1, r2 := new(health.Route), new(health.Route)
+	candidates := []Candidate{{Source: source.Candidate{ID: "a"}, Route: r1}, {Source: source.Candidate{ID: "b"}, Route: r2}}
+	eval := func(ctx context.Context, r *health.Route, _ health.Profile) (health.Decision, error) {
+		if r == r2 {
+			started <- struct{}{}
+			select {
+			case <-slow:
+			case <-ctx.Done():
+				return health.Decision{}, ctx.Err()
+			}
+		}
+		return health.Decision{Eligible: true, Results: [][]health.Measurement{{{OK: true, Duration: time.Millisecond}}}}, nil
+	}
+	var progressive, full Pool
+	done := make(chan error, 2)
+	progressiveConfig := c
+	go func() { done <- progressive.survey(context.Background(), progressiveConfig, candidates, eval) }()
+	c.Full = true
+	go func() { done <- full.survey(context.Background(), c, candidates, eval) }()
+	<-started
+	<-started
+	deadline := time.Now().Add(time.Second)
+	for progressive.Snapshot().State != Ready && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if s := progressive.Snapshot(); s.State != Ready || s.Complete || len(s.Active) != 1 {
+		t.Fatalf("progressive: %+v", s)
+	}
+	if s := full.Snapshot(); s.State != Waiting || len(s.Active) != 0 {
+		t.Fatalf("full: %+v", s)
+	}
+	close(slow)
+	for i := 0; i < 2; i++ {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := full.Snapshot()
+	if !s.Complete || s.State != Ready || s.Active[0].ID != "a" || len(s.Reserve) != 1 || s.Reserve[0].ID != "b" {
+		t.Fatalf("ranking: %+v", s)
+	}
+}
+
+type fixtureOutbound struct {
+	adapter.Outbound
+	calls atomic.Int32
+}
+
+func (f *fixtureOutbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	f.calls.Add(1)
+	client, server := net.Pipe()
+	go func() {
+		defer server.Close()
+		req, err := http.ReadRequest(bufio.NewReader(server))
+		if err == nil {
+			req.Body.Close()
+			_, _ = io.WriteString(server, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx")
+		}
+	}()
+	return client, nil
+}
+func TestImportedCandidateUsesFreshHealthMeasurements(t *testing.T) {
+	nodes, err := source.Import(context.Background(), []source.Input{{Name: "fixture", Data: []byte("http://fixture.test:8080")}}, source.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := new(fixtureOutbound)
+	route, err := health.NewRoute(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	monitor := new(health.Monitor)
+	p := profile()
+	p.Rounds = 2
+	p.Successes = 2
+	// Seed the monitor cache, then require a fresh transfer for both rounds.
+	if _, err = monitor.Evaluate(context.Background(), route, p, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	pool := new(Pool)
+	cfg := Config{Minimum: 1, ActiveLimit: 1, Parallel: 1, SurveyTimeout: time.Second, Profile: p}
+	if err = pool.Survey(context.Background(), cfg, []Candidate{{Source: nodes[0], Route: route}}, monitor); err != nil {
+		t.Fatal(err)
+	}
+	if out.calls.Load() != 4 || pool.Snapshot().State != Ready || pool.Snapshot().Active[0].ID != nodes[0].ID {
+		t.Fatalf("calls=%d snapshot=%+v", out.calls.Load(), pool.Snapshot())
+	}
+}
+
+func TestBoundedRankingAndDegraded(t *testing.T) {
+	p := new(Pool)
+	cfg := Config{Minimum: 2, ActiveLimit: 2, Parallel: 2, SurveyTimeout: time.Second, Profile: profile()}
+	routes := []*health.Route{new(health.Route), new(health.Route), new(health.Route), new(health.Route)}
+	nodes := make([]Candidate, len(routes))
+	for i, r := range routes {
+		nodes[i] = Candidate{Source: source.Candidate{ID: string(rune('a' + i))}, Route: r}
+	}
+	var active, peak atomic.Int32
+	eval := func(ctx context.Context, r *health.Route, _ health.Profile) (health.Decision, error) {
+		n := active.Add(1)
+		for old := peak.Load(); n > old && !peak.CompareAndSwap(old, n); old = peak.Load() {
+		}
+		defer active.Add(-1)
+		time.Sleep(time.Millisecond)
+		i := 0
+		for routes[i] != r {
+			i++
+		}
+		if i == 3 {
+			return health.Decision{Eligible: false}, nil
+		}
+		values := [][]time.Duration{{9, 1, 5}, {4, 4, 4}, {2, 2, 2}}[i]
+		ms := make([]health.Measurement, 3)
+		for j, v := range values {
+			ms[j] = health.Measurement{OK: true, Duration: v * time.Millisecond}
+		}
+		return health.Decision{Eligible: true, Results: [][]health.Measurement{ms}}, nil
+	}
+	if err := p.survey(context.Background(), cfg, nodes, eval); err != nil {
+		t.Fatal(err)
+	}
+	s := p.Snapshot()
+	if peak.Load() > 2 || s.State != Ready || len(s.Active) != 2 || s.Active[0].ID != "c" || s.Active[1].ID != "b" || len(s.Reserve) != 1 || s.Reserve[0].ID != "a" {
+		t.Fatalf("peak=%d snapshot=%+v", peak.Load(), s)
+	}
+	if err := p.survey(context.Background(), cfg, nil, eval); err != nil {
+		t.Fatal(err)
+	}
+	if s = p.Snapshot(); s.State != Degraded || !s.Complete || len(s.Active) != 0 {
+		t.Fatalf("empty: %+v", s)
+	}
+}

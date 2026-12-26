@@ -1,0 +1,194 @@
+// Package pool qualifies imported candidates independently for each pool.
+package pool
+
+import (
+	"context"
+	"errors"
+	"sort"
+	"sync"
+	"time"
+
+	"github.com/d1ys3nk0/hurdly/app/internal/health"
+	"github.com/d1ys3nk0/hurdly/app/internal/source"
+)
+
+type State string
+
+const (
+	Waiting  State = "waiting"
+	Degraded State = "degraded"
+	Ready    State = "ready"
+)
+
+type Candidate struct {
+	Source            source.Candidate
+	Route             *health.Route
+	PreviouslyHealthy bool
+}
+type Config struct {
+	Minimum, ActiveLimit, Parallel int
+	Full                           bool
+	SurveyTimeout                  time.Duration
+	Profile                        health.Profile
+}
+type Member struct {
+	ID     string
+	Median time.Duration
+}
+type Snapshot struct {
+	State           State
+	Active, Reserve []Member
+	Complete        bool
+}
+type evaluator func(context.Context, *health.Route, health.Profile) (health.Decision, error)
+
+// freshEvaluator deliberately disables the monitor cache for admission.
+func freshEvaluator(m *health.Monitor) evaluator {
+	return func(ctx context.Context, r *health.Route, p health.Profile) (health.Decision, error) {
+		return m.Evaluate(ctx, r, p, 0)
+	}
+}
+
+type Pool struct {
+	mu       sync.RWMutex
+	snapshot Snapshot
+	running  bool
+}
+
+func (p *Pool) Snapshot() Snapshot {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	s := p.snapshot
+	s.Active = append([]Member(nil), s.Active...)
+	s.Reserve = append([]Member(nil), s.Reserve...)
+	return s
+}
+func (p *Pool) publish(s Snapshot) { p.mu.Lock(); p.snapshot = s; p.mu.Unlock() }
+
+// Survey is synchronous; callers may run different pools concurrently. Each invocation
+// publishes only results measured by that invocation, never an old snapshot.
+func (p *Pool) Survey(ctx context.Context, c Config, candidates []Candidate, monitor *health.Monitor) error {
+	if monitor == nil {
+		return errors.New("missing health monitor")
+	}
+	return p.survey(ctx, c, candidates, freshEvaluator(monitor))
+}
+
+func (p *Pool) survey(ctx context.Context, c Config, candidates []Candidate, evaluate evaluator) error {
+	if c.Minimum < 1 || c.ActiveLimit < c.Minimum || c.Parallel < 1 || c.Parallel > 100 || c.SurveyTimeout <= 0 || evaluate == nil || health.ValidateProfile(c.Profile) != nil || len(candidates) > 4096 {
+		return errors.New("invalid pool configuration")
+	}
+	seen := map[string]bool{}
+	for _, n := range candidates {
+		if n.Source.ID == "" || n.Route == nil || seen[n.Source.ID] {
+			return errors.New("invalid candidate")
+		}
+		seen[n.Source.ID] = true
+	}
+	// A pool has one survey at a time; reject overlaps rather than publish stale results.
+	p.mu.Lock()
+	if p.running {
+		p.mu.Unlock()
+		return errors.New("survey already running")
+	}
+	p.running = true
+	p.snapshot = Snapshot{State: Waiting}
+	p.mu.Unlock()
+	defer func() { p.mu.Lock(); p.running = false; p.mu.Unlock() }()
+	ordered := append([]Candidate(nil), candidates...)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		if ordered[i].PreviouslyHealthy != ordered[j].PreviouslyHealthy {
+			return ordered[i].PreviouslyHealthy
+		}
+		return ordered[i].Source.ID < ordered[j].Source.ID
+	})
+	ctx, cancel := context.WithTimeout(ctx, c.SurveyTimeout)
+	defer cancel()
+	type result struct {
+		member   Member
+		eligible bool
+	}
+	jobs := make(chan Candidate)
+	results := make(chan result, c.Parallel)
+	var wg sync.WaitGroup
+	for i := 0; i < c.Parallel; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for n := range jobs {
+				d, e := evaluate(ctx, n.Route, c.Profile)
+				var durations []time.Duration
+				if e == nil && d.Eligible {
+					for _, target := range d.Results {
+						for _, v := range target {
+							if v.OK {
+								durations = append(durations, v.Duration)
+							}
+						}
+					}
+				}
+				if len(durations) > 0 {
+					sort.Slice(durations, func(i, j int) bool { return durations[i] < durations[j] })
+					median := durations[len(durations)/2]
+					if len(durations)%2 == 0 {
+						a, b := durations[len(durations)/2-1], median
+						median = a + (b-a)/2
+					}
+					results <- result{Member{n.Source.ID, median}, true}
+				} else {
+					results <- result{}
+				}
+			}
+		}()
+	}
+	go func() {
+		defer close(jobs)
+		for _, n := range ordered {
+			select {
+			case jobs <- n:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	go func() { wg.Wait(); close(results) }()
+	members := []Member{}
+	completed := 0
+	publish := func(complete bool) {
+		sort.Slice(members, func(i, j int) bool {
+			if members[i].Median != members[j].Median {
+				return members[i].Median < members[j].Median
+			}
+			return members[i].ID < members[j].ID
+		})
+		s := Snapshot{State: Waiting, Complete: complete}
+		if len(members) >= c.Minimum && (!c.Full || complete) {
+			s.State = Ready
+			end := min(len(members), c.ActiveLimit)
+			s.Active = append([]Member(nil), members[:end]...)
+			s.Reserve = append([]Member(nil), members[end:]...)
+		} else if complete {
+			s.State = Degraded
+		}
+		p.publish(s)
+	}
+	publish(false)
+	for r := range results {
+		completed++
+		if r.eligible {
+			members = append(members, r.member)
+		}
+		publish(false)
+	}
+	complete := completed == len(candidates) && ctx.Err() == nil
+	publish(complete)
+	if ctx.Err() != nil {
+		p.mu.Lock()
+		if p.snapshot.State == Waiting {
+			p.snapshot.State = Degraded
+		}
+		p.mu.Unlock()
+		return ctx.Err()
+	}
+	return nil
+}
