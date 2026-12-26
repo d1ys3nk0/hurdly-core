@@ -273,7 +273,7 @@ func (r *PortableRuntime) Resurvey(ctx context.Context, name string) error {
 		return err
 	}
 	defer done()
-	return p.pool.Survey(operation, p.cfg, p.candidates)
+	return p.pool.SurveyWithUDPContext(operation, r.runtimeCtx, p.cfg, p.candidates)
 }
 func (r *PortableRuntime) Close() error {
 	r.once.Do(func() {
@@ -286,6 +286,9 @@ func (r *PortableRuntime) Close() error {
 		r.surveys.Wait()
 		r.recoveries.Wait()
 		r.controls.Wait()
+		for _, p := range r.pools {
+			p.pool.CloseUDP()
+		}
 		r.closeErr = r.instance.Close()
 		if r.batch != nil {
 			if err := r.batch.Close(); r.closeErr == nil {
