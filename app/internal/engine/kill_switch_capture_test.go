@@ -752,6 +752,81 @@ func TestKillSwitchCapture(t *testing.T) {
 		noDirect("sticky-after-expiry")
 	})
 
+	t.Run("cold-start-held-source-ipv4-tcp", func(t *testing.T) {
+		stalled, e := net.Listen("tcp4", "127.0.0.1:0")
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer stalled.Close()
+		entered, release := make(chan struct{}), make(chan struct{})
+		go func() {
+			c, e := stalled.Accept()
+			if e != nil {
+				return
+			}
+			defer c.Close()
+			close(entered)
+			<-release
+		}()
+		defer close(release)
+		path := filepath.Join(t.TempDir(), "source")
+		if e = os.WriteFile(path, []byte("https://"+stalled.Addr().String()), 0600); e != nil {
+			t.Fatal(e)
+		}
+		dest, e := net.Listen("tcp4", "127.0.0.1:0")
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer dest.Close()
+		port := dest.Addr().(*net.TCPAddr).Port
+		l, e := net.Listen("tcp4", "127.0.0.1:0")
+		if e != nil {
+			t.Fatal(e)
+		}
+		addr := l.Addr().String()
+		l.Close()
+		cfg := &config.Config{Sources: []config.Source{{Name: "s", Path: path}}, HealthProfiles: []config.HealthProfile{{Name: "h", Rounds: 1, Successes: 1, Targets: []config.HealthTarget{{URL: "http://fixture.test/health", Bytes: 1}}}}, Pools: []config.Pool{{Name: "p", Sources: []string{"s"}, HealthProfile: "h"}}, Policies: []config.Policy{{Name: "p"}}, Listeners: []config.Listener{{Name: "l", Type: "socks5", Listen: addr, Pool: "p", Policy: "p", AllowedSources: []string{"127.0.0.0/8"}}}}
+		rt, e := engine.StartPortableRuntime(context.Background(), cfg, engine.PortableOptions{})
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer rt.Close()
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("source request did not start")
+		}
+		snap, e := rt.Snapshot("p")
+		if e != nil || snap.Complete || len(snap.Active) != 0 {
+			t.Fatalf("pool unexpectedly ready: %+v %v", snap, e)
+		}
+		marker := []byte("cold-start-protected-marker")
+		d, e := proxy.SOCKS5("tcp", addr, nil, &net.Dialer{Timeout: time.Second})
+		if e != nil {
+			t.Fatal(e)
+		}
+		c, e := d.Dial("tcp", dest.Addr().String())
+		if e == nil {
+			_, _ = c.Write(marker)
+			c.Close()
+		}
+		timer := time.NewTimer(500 * time.Millisecond)
+		defer timer.Stop()
+		for {
+			select {
+			case p := <-packets:
+				if captureDestination(p, "ipv4", "tcp", port, marker) {
+					t.Fatal("cold-start direct payload observed")
+				}
+			case <-timer.C:
+				if dropped.Load() != 0 {
+					t.Fatal("capture queue overflow")
+				}
+				return
+			}
+		}
+	})
+
 }
 
 // Ethernet header followed by an unfragmented IPv4 or IPv6 TCP/UDP packet.
