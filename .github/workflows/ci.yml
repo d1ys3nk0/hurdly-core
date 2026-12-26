@@ -1,0 +1,83 @@
+---
+
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+          cache-dependency-path: app/go.sum
+      - name: Install Task
+        run: go install github.com/go-task/task/v3/cmd/task@v3.55.0
+      - name: Record toolchain
+        run: |
+          go version
+          task --version
+      - name: Check formatting
+        working-directory: app
+        run: |
+          files=$(git ls-files '*.go' | xargs gofmt -l)
+          if [ -n "$files" ]; then
+            printf '%s\n' "$files"
+            exit 1
+          fi
+      - name: Vet
+        working-directory: app
+        run: go vet -tags with_quic,with_utls ./...
+      - name: Check from repository root
+        run: task check
+      - name: Check independent module
+        working-directory: app
+        run: task check
+      - name: Race tests
+        working-directory: app
+        run: go test -race -tags with_quic,with_utls ./...
+
+  cross-build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - {os: linux, arch: amd64}
+          - {os: linux, arch: arm64}
+          - {os: darwin, arch: amd64}
+          - {os: darwin, arch: arm64}
+          - {os: windows, arch: amd64}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+          cache-dependency-path: app/go.sum
+      - name: Record toolchain
+        run: go version
+      - name: Build portable command
+        working-directory: app
+        env:
+          GOOS: ${{ matrix.target.os }}
+          GOARCH: ${{ matrix.target.arch }}
+          CGO_ENABLED: '0'
+        run: go build -tags with_quic,with_utls -o "$RUNNER_TEMP/hurdly" ./cmd/hurdly
