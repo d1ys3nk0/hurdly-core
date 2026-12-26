@@ -113,6 +113,8 @@ func TestStickyFailureExpiryAndConcurrency(t *testing.T) {
 	normal.ConfigureSticky("username", false, time.Hour, 2)
 	strict, _ := selection.New("sticky", p, candidates)
 	strict.ConfigureSticky("username", true, 100*time.Millisecond, 2)
+	expiring, _ := selection.New("sticky", p, candidates)
+	expiring.ConfigureSticky("username", true, 100*time.Millisecond, 2)
 	flow := selection.Flow{Username: "alice"}
 	get := func(s *selection.Selector, f selection.Flow) (string, error) {
 		c, release, e := s.AcquireFlow(f)
@@ -124,6 +126,9 @@ func TestStickyFailureExpiryAndConcurrency(t *testing.T) {
 	}
 	original, e := get(normal, flow)
 	if e != nil {
+		t.Fatal(e)
+	}
+	if _, e := get(expiring, flow); e != nil {
 		t.Fatal(e)
 	}
 	strictID, e := get(strict, flow)
@@ -148,6 +153,10 @@ func TestStickyFailureExpiryAndConcurrency(t *testing.T) {
 	}
 	if _, e = get(strict, selection.Flow{Username: "bob"}); e != nil {
 		t.Fatal("unrelated identity blocked", e)
+	}
+	time.Sleep(120 * time.Millisecond)
+	if got, err := get(expiring, flow); err != nil || got != replacement {
+		t.Fatal("strict did not reassign after expiry", err)
 	}
 	failures[failed].Store(false)
 	survey()
