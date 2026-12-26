@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -124,7 +125,7 @@ func TestWatchdogDetectsListenerFailureWhilePoolReady(t *testing.T) {
 	}
 	gateway := free.Addr().String()
 	free.Close()
-	cfg := &config.Config{Sources: []config.Source{{Name: "s", Path: sourcePath}}, HealthProfiles: []config.HealthProfile{{Name: "h", Rounds: 1, Successes: 1, Targets: []config.HealthTarget{{URL: "http://fixture.test/health", Bytes: 1}}}}, Pools: []config.Pool{{Name: "p", Sources: []string{"s"}, HealthProfile: "h"}}, Policies: []config.Policy{{Name: "r"}}, Listeners: []config.Listener{{Name: "l", Type: "http", Listen: gateway, Pool: "p", Policy: "r", AllowedSources: []string{"127.0.0.0/8"}}}}
+	cfg := &config.Config{Sources: []config.Source{{Name: "s", Path: sourcePath}}, HealthProfiles: []config.HealthProfile{{Name: "h", Rounds: 1, Successes: 1, Targets: []config.HealthTarget{{URL: "http://fixture.test/health", Bytes: 1}}}}, Pools: []config.Pool{{Name: "p", Sources: []string{"s"}, HealthProfile: "h"}}, Policies: []config.Policy{{Name: "r"}}, Listeners: []config.Listener{{Name: "l", Type: "http", Listen: gateway, Pool: "p", Policy: "r", AllowedSources: []string{"127.0.0.0/8"}, Authentication: true, Users: []config.User{{Username: "fixture-user", Password: "fixture-pass"}}}}}
 	rt, err := engine.StartPortableRuntime(context.Background(), cfg, engine.PortableOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -176,13 +177,29 @@ func TestWatchdogDetectsListenerFailureWhilePoolReady(t *testing.T) {
 	}()
 	defer func() { front.Close(); <-done }()
 	status := filepath.Join(dir, "watchdog.json")
+	auth := filepath.Join(dir, "auth.json")
+	if err := os.WriteFile(auth, []byte(`{"username":"fixture-user","password":"fixture-pass"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	binary := filepath.Join(dir, "hurdly")
+	if output, err := exec.Command("go", "build", "-tags", "with_quic,with_utls", "-o", binary, ".").CombinedOutput(); err != nil {
+		t.Fatalf("build: %v %s", err, output)
+	}
 	run := func(proxy string) (int, string) {
-		var out, stderr bytes.Buffer
-		code := runWatchdog(context.Background(), []string{"-proxy", "http://" + proxy, "-target", "http://fixture.test/data?token=hidden", "-status-file", status, "-expected-bytes", "1", "-timeout", "1s", "-once"}, &out, &stderr)
-		if strings.Contains(out.String()+stderr.String(), "hidden") {
-			t.Fatal("target leaked")
+		cmd := exec.Command(binary, "watchdog", "-proxy", "http://"+proxy, "-proxy-auth-file", auth, "-target", "http://fixture.test/data?token=hidden", "-status-file", status, "-expected-bytes", "1", "-timeout", "1s", "-once")
+		out, err := cmd.CombinedOutput()
+		code := 0
+		if err != nil {
+			if exit, ok := err.(*exec.ExitError); ok {
+				code = exit.ExitCode()
+			} else {
+				t.Fatal(err)
+			}
 		}
-		return code, out.String()
+		if strings.Contains(string(out), "hidden") || strings.Contains(string(out), "fixture-pass") {
+			t.Fatal("sensitive value leaked")
+		}
+		return code, string(out)
 	}
 	if code, out := run(front.Addr().String()); code != 0 {
 		t.Fatalf("initial transfer %d %s", code, out)
