@@ -24,22 +24,31 @@ type runtimePool struct {
 
 // PortableRuntime retains bound candidate engines for the lifetime of client flows.
 type PortableRuntime struct {
-	mu             sync.RWMutex
-	runtimeCtx     context.Context
-	closing        bool
-	controls       sync.WaitGroup
-	instance       *box.Box
-	batch          *candidateroute.Batch
-	pools          map[string]*runtimePool
-	once           sync.Once
-	closeErr       error
-	sourceFailures int
-	cancel         context.CancelFunc
-	surveys        sync.WaitGroup
+	mu               sync.RWMutex
+	runtimeCtx       context.Context
+	closing          bool
+	controls         sync.WaitGroup
+	instance         *box.Box
+	batch            *candidateroute.Batch
+	pools            map[string]*runtimePool
+	once             sync.Once
+	closeErr         error
+	sourceFailures   int
+	cancel           context.CancelFunc
+	surveys          sync.WaitGroup
+	recoveries       sync.WaitGroup
+	recoveryInterval time.Duration
 }
 
 // StartPortableRuntime starts listeners before loading source data.
 func StartPortableRuntime(ctx context.Context, c *config.Config, options PortableOptions) (*PortableRuntime, error) {
+	return startPortableRuntimeWithRecoveryInterval(ctx, c, options, time.Minute)
+}
+
+func startPortableRuntimeWithRecoveryInterval(ctx context.Context, c *config.Config, options PortableOptions, interval time.Duration) (*PortableRuntime, error) {
+	if interval < time.Second {
+		return nil, errors.New("invalid recovery interval")
+	}
 	if err := ValidatePortable(c); err != nil {
 		return nil, err
 	}
@@ -49,7 +58,7 @@ func StartPortableRuntime(ctx context.Context, c *config.Config, options Portabl
 		return nil, err
 	}
 	runCtx, cancel := context.WithCancel(ctx)
-	r := &PortableRuntime{instance: instance, cancel: cancel, runtimeCtx: runCtx, pools: map[string]*runtimePool{}}
+	r := &PortableRuntime{instance: instance, cancel: cancel, runtimeCtx: runCtx, recoveryInterval: interval, pools: map[string]*runtimePool{}}
 	for _, p := range c.Pools {
 		r.pools[p.Name] = &runtimePool{pool: new(pool.Pool)}
 	}
@@ -185,7 +194,15 @@ func (r *PortableRuntime) prepare(ctx context.Context, c *config.Config, registr
 	var wg sync.WaitGroup
 	for _, rp := range prepared {
 		wg.Add(1)
-		go func(p *runtimePool) { defer wg.Done(); _ = p.pool.Survey(ctx, p.cfg, p.candidates) }(rp)
+		go func(p *runtimePool) {
+			defer wg.Done()
+			_ = p.pool.Survey(ctx, p.cfg, p.candidates)
+			if ctx.Err() != nil || p.pool.Snapshot().Generation == 0 {
+				return
+			}
+			r.recoveries.Add(1)
+			go func() { defer r.recoveries.Done(); runPoolRecovery(ctx, p, r.recoveryInterval) }()
+		}(rp)
 	}
 	wg.Wait()
 }
@@ -251,6 +268,7 @@ func (r *PortableRuntime) Close() error {
 		}
 		r.mu.Unlock()
 		r.surveys.Wait()
+		r.recoveries.Wait()
 		r.controls.Wait()
 		r.closeErr = r.instance.Close()
 		if r.batch != nil {
