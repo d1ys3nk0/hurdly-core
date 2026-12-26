@@ -17,22 +17,39 @@ func TestHookCancellationStopsChild(t *testing.T) {
 	script := filepath.Join(dir, "hook")
 	marker := filepath.Join(dir, "child-ran")
 	started := filepath.Join(dir, "child-started")
-	content := "#!/bin/sh\n(/bin/echo yes > " + started + "; /bin/sleep 2; /bin/echo bad > " + marker + ") &\nwait\n"
+	content := "#!/bin/sh\n(/bin/echo yes > " + started + "; /bin/sleep 3; /bin/echo bad > " + marker + ") &\nwait\n"
 	if err := os.WriteFile(script, []byte(content), 0700); err != nil {
 		t.Fatal(err)
 	}
-	start := time.Now()
-	err := (management.Hook{Executable: script, Timeout: time.Second}).Run(context.Background())
-	if err == nil {
-		t.Fatal("expected timeout")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- (management.Hook{Executable: script, Timeout: 15 * time.Second}).Run(ctx) }()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, err := os.Stat(started); err == nil {
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("hook exited before child started: %v", err)
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("child did not start")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
-	if time.Since(start) > 3*time.Second {
+	cancel()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected cancellation")
+		}
+	case <-time.After(5 * time.Second):
 		t.Fatal("cancellation was not bounded")
 	}
-	if _, err := os.Stat(started); err != nil {
-		t.Fatal("child did not start", err)
-	}
-	time.Sleep(1500 * time.Millisecond)
+	time.Sleep(3500 * time.Millisecond)
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
 		t.Fatalf("child survived: %v", err)
 	}
