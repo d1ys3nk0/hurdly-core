@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 )
 
 const maxSize = 1 << 20
@@ -116,7 +117,15 @@ func scan(d *json.Decoder, depth int) error {
 				return err
 			}
 			key, ok := k.(string)
-			if !ok || seen[key] {
+			if !ok {
+				return errors.New("key")
+			}
+			for prior := range seen {
+				if strings.EqualFold(prior, key) {
+					return errors.New("duplicate")
+				}
+			}
+			if seen[key] {
 				return errors.New("duplicate")
 			}
 			seen[key] = true
@@ -146,7 +155,12 @@ func (c *Config) validate() error {
 	pools := map[string]Pool{}
 	policies := map[string]bool{}
 	names := map[string]bool{}
-	addresses := map[string]bool{}
+	type endpoint struct {
+		ip   net.IP
+		port int
+	}
+	var addresses []endpoint
+	tunSeen := false
 	for _, s := range c.Sources {
 		if s.Name == "" || s.Path == "" || sources[s.Name] {
 			return invalid("source")
@@ -155,13 +169,13 @@ func (c *Config) validate() error {
 	}
 	for _, h := range c.HealthProfiles {
 		if h.Name == "" || profiles[h.Name] || h.Rounds < 1 || h.Successes < 1 || h.Successes > h.Rounds {
-			return invalid("health profile")
+			return invalid("health profile name or success threshold")
 		}
 		profiles[h.Name] = true
 	}
 	for _, p := range c.Pools {
 		if p.Name == "" || pools[p.Name].Name != "" || !profiles[p.HealthProfile] || len(p.Sources) == 0 {
-			return invalid("pool")
+			return invalid("pool name, source list or health profile reference")
 		}
 		seen := map[string]bool{}
 		for _, s := range p.Sources {
@@ -182,27 +196,27 @@ func (c *Config) validate() error {
 			return invalid("policy")
 		}
 		if p.Fallback != "" && p.Fallback != "block" && p.Fallback != "direct" {
-			return invalid("fallback")
+			return invalid("policy fallback: direct requires disabled kill switch; use block or direct")
 		}
 		if p.Fallback == "direct" && p.KillSwitchEnabled() {
-			return invalid("fallback")
+			return invalid("policy fallback: direct requires disabled kill switch; use block or direct")
 		}
 		policies[p.Name] = true
 	}
 	for _, l := range c.Listeners {
 		p, ok := pools[l.Pool]
 		if l.Name == "" || names[l.Name] || !ok || !policies[l.Policy] {
-			return invalid("listener reference")
+			return invalid("listener name, pool or policy reference")
 		}
 		names[l.Name] = true
 		if l.Type != "http" && l.Type != "socks5" && l.Type != "tun" {
 			return invalid("listener type")
 		}
 		if l.UDP && l.Type != "socks5" && l.Type != "tun" {
-			return invalid("listener UDP")
+			return invalid("listener UDP: only SOCKS5 and TUN support UDP")
 		}
-		if p.Affinity == "username" && !l.Authentication {
-			return invalid("listener authentication")
+		if p.Affinity == "username" && (!l.Authentication || l.Type == "tun") {
+			return invalid("listener authentication: username affinity requires an authenticated proxy listener")
 		}
 		if l.Type != "tun" {
 			host, port, err := net.SplitHostPort(l.Listen)
@@ -210,12 +224,21 @@ func (c *Config) validate() error {
 			if err != nil || host == "" || e != nil || n < 1 || n > 65535 {
 				return invalid("listener address")
 			}
-			if addresses[l.Listen] {
-				return invalid("duplicate listener")
+			ip := net.ParseIP(host)
+			if ip == nil {
+				return invalid("listener address")
 			}
-			addresses[l.Listen] = true
-		} else if l.Listen != "" {
-			return invalid("TUN listener")
+			for _, prior := range addresses {
+				if n == prior.port && (ip.Equal(prior.ip) || ip.IsUnspecified() || prior.ip.IsUnspecified()) {
+					return invalid("duplicate listener")
+				}
+			}
+			addresses = append(addresses, endpoint{ip, n})
+		} else {
+			if l.Listen != "" || tunSeen {
+				return invalid("TUN listener")
+			}
+			tunSeen = true
 		}
 	}
 	if len(c.Listeners) == 0 {
