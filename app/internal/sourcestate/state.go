@@ -242,18 +242,25 @@ func InputsFromConfig(sources []config.Source) ([]source.Input, error) {
 // PinPresent reports whether the exact pin still belongs to the source. Presence
 // alone never establishes eligibility; absence must block the pin.
 func (m *Manager) PinPresent(id, sourceName string) bool {
+	_, ok := m.ResolvePin(id, sourceName)
+	return ok
+}
+
+// ResolvePin returns only the exact pinned candidate. A missing result must block;
+// a returned candidate still requires fresh qualification.
+func (m *Manager) ResolvePin(id, sourceName string) (source.Candidate, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, c := range m.candidates {
 		if c.ID == id {
 			for _, member := range c.Membership {
 				if member.Source == sourceName {
-					return true
+					return clone([]source.Candidate{c})[0], true
 				}
 			}
 		}
 	}
-	return false
+	return source.Candidate{}, false
 }
 
 func validCache(nodes []source.Candidate, inputs []source.Input) bool {

@@ -5,6 +5,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,7 +15,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/d1ys3nk0/hurdly/app/internal/health"
 	"github.com/d1ys3nk0/hurdly/app/internal/source"
+	"github.com/sagernet/sing-box/adapter"
+	M "github.com/sagernet/sing/common/metadata"
 )
 
 func TestImporterToPrivateStorage(t *testing.T) {
@@ -128,6 +132,9 @@ func TestConcurrentManagerHandoff(t *testing.T) {
 	if err = b.Refresh(context.Background()); err != nil {
 		t.Fatal(err)
 	}
+	if _, ok := b.ResolvePin(old, "one"); ok {
+		t.Fatal("missing pin resolved")
+	}
 	if b.PinPresent(old, "one") || a.PinPresent(old, "one") {
 		t.Fatal("removed pin visible")
 	}
@@ -136,9 +143,10 @@ func TestConcurrentManagerHandoff(t *testing.T) {
 func TestTimedRefresh(t *testing.T) {
 	dir := t.TempDir()
 	os.Chmod(dir, 0700)
+	var calls atomic.Int32
 	var body atomic.Value
 	body.Store("socks://first.invalid:1080")
-	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(body.Load().(string))) }))
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls.Add(1); w.Write([]byte(body.Load().(string))) }))
 	defer server.Close()
 	roots := x509.NewCertPool()
 	roots.AddCert(server.Certificate())
@@ -163,6 +171,13 @@ func TestTimedRefresh(t *testing.T) {
 	}
 	wait(func() bool { return len(m.Snapshot()) == 1 })
 	initial := m.Snapshot()[0].ID
+	body.Store("invalid")
+	before := calls.Load()
+	wait(func() bool { return calls.Load() > before })
+	time.Sleep(30 * time.Millisecond)
+	if m.Snapshot()[0].ID != initial {
+		t.Fatal("failed scheduled refresh changed snapshot")
+	}
 	body.Store("socks://second.invalid:1080")
 	wait(func() bool { s := m.Snapshot(); return len(s) == 1 && s[0].ID != initial })
 }
@@ -287,5 +302,61 @@ func TestDirectorySyncFailureRetainsPublishedState(t *testing.T) {
 	defer restored.Close()
 	if len(restored.Snapshot()) != 1 || restored.Snapshot()[0].ID != id {
 		t.Fatal("disk and memory disagree")
+	}
+}
+
+// scriptedOutbound is a controlled candidate route; it never contacts a real host.
+type scriptedOutbound struct {
+	adapter.Outbound
+	target string
+}
+
+func (o scriptedOutbound) DialContext(ctx context.Context, network string, _ M.Socksaddr) (net.Conn, error) {
+	return (&net.Dialer{}).DialContext(ctx, network, o.target)
+}
+
+func TestRestoredCandidateRequiresHealthMeasurement(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "cache")
+	in := []source.Input{{Name: "one", Data: []byte("socks://first.invalid:1080")}}
+	m, err := Open(path, in, source.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	id := m.Snapshot()[0].ID
+	m.Close()
+	m, err = Open(path, in, source.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	candidate, ok := m.ResolvePin(id, "one")
+	if !ok || candidate.ID != id {
+		t.Fatal("cache not restored")
+	}
+	var status atomic.Int32
+	status.Store(503)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(int(status.Load())); w.Write([]byte("ok")) }))
+	defer server.Close()
+	route, err := health.NewRoute(scriptedOutbound{target: server.Listener.Addr().String()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	profile := health.Profile{Name: "fresh", Rounds: 1, Successes: 1, Targets: []health.Target{{Required: true, Probe: health.Probe{URL: server.URL, Status: 200, Bytes: 2, Timeout: time.Second}}}}
+	monitor := new(health.Monitor)
+	decision, err := monitor.Evaluate(context.Background(), route, profile, 0)
+	if err != nil || decision.Eligible {
+		t.Fatal("failed check admitted candidate")
+	}
+	status.Store(200)
+	decision, err = monitor.Evaluate(context.Background(), route, profile, 0)
+	if err != nil || !decision.Eligible {
+		t.Fatal("fresh passing check did not qualify candidate")
 	}
 }
