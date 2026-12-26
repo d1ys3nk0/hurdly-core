@@ -39,6 +39,13 @@ type PortableRuntime struct {
 	surveys          sync.WaitGroup
 	recoveries       sync.WaitGroup
 	recoveryInterval time.Duration
+	drainTimeout     time.Duration
+	registry         *selectorRegistry
+	config           *config.Config
+	statePath        string
+	generationMu     sync.Mutex
+	generationCancel context.CancelFunc
+	retirements      sync.WaitGroup
 }
 
 // StartPortableRuntime starts listeners before loading source data.
@@ -59,7 +66,7 @@ func startPortableRuntimeWithRecoveryInterval(ctx context.Context, c *config.Con
 		return nil, err
 	}
 	runCtx, cancel := context.WithCancel(ctx)
-	r := &PortableRuntime{instance: instance, cancel: cancel, runtimeCtx: runCtx, recoveryInterval: interval, pools: map[string]*runtimePool{}}
+	r := &PortableRuntime{instance: instance, cancel: cancel, runtimeCtx: runCtx, recoveryInterval: interval, drainTimeout: 30 * time.Second, registry: registry, config: c, statePath: os.Getenv("HURDLY_SOURCE_STATE_FILE"), pools: map[string]*runtimePool{}}
 	for _, p := range c.Pools {
 		r.pools[p.Name] = &runtimePool{pool: new(pool.Pool)}
 	}
@@ -76,9 +83,12 @@ func (r *PortableRuntime) prepare(ctx context.Context, c *config.Config, registr
 		r.mu.Unlock()
 		return
 	}
-	if path := os.Getenv("HURDLY_SOURCE_STATE_FILE"); path != "" {
+	if path := r.statePath; path != "" {
 		nodes, failures := loadSourceSnapshot(ctx, c.Sources, path, source.Options{})
 		r.prepareCandidates(ctx, c, registry, nodes, failures)
+		if ctx.Err() == nil {
+			r.runSourceRefresh(ctx)
+		}
 		return
 	}
 	type result struct {
@@ -144,12 +154,16 @@ func (r *PortableRuntime) prepareCandidates(ctx context.Context, c *config.Confi
 	if err != nil {
 		return
 	}
+	generationCtx, cancel := context.WithCancel(ctx)
+	generation := newFlowGeneration(batch.Close)
 	r.mu.Lock()
+	r.generationCancel = cancel
 	r.batch = batch
 	r.sourceFailures = failures
 	r.pools = prepared
 	registry.mu.Lock()
 	registry.values = selectors
+	registry.generation = generation
 	registry.mu.Unlock()
 	r.mu.Unlock()
 	var wg sync.WaitGroup
@@ -157,12 +171,12 @@ func (r *PortableRuntime) prepareCandidates(ctx context.Context, c *config.Confi
 		wg.Add(1)
 		go func(p *runtimePool) {
 			defer wg.Done()
-			_ = p.pool.Survey(ctx, p.cfg, p.candidates)
+			_ = p.pool.Survey(generationCtx, p.cfg, p.candidates)
 			if ctx.Err() != nil || p.pool.Snapshot().Generation == 0 {
 				return
 			}
 			r.recoveries.Add(1)
-			go func() { defer r.recoveries.Done(); runPoolRecovery(ctx, p, r.recoveryInterval) }()
+			go func() { defer r.recoveries.Done(); runPoolRecovery(generationCtx, p, r.recoveryInterval) }()
 		}(rp)
 	}
 	wg.Wait()
@@ -267,6 +281,8 @@ func (r *PortableRuntime) control(ctx context.Context, name string) (context.Con
 
 // Pin freshly verifies the requested member before changing a manual pool.
 func (r *PortableRuntime) Pin(ctx context.Context, poolName, id string) error {
+	r.generationMu.Lock()
+	defer r.generationMu.Unlock()
 	operation, p, done, err := r.control(ctx, poolName)
 	if err != nil {
 		return err
@@ -277,6 +293,8 @@ func (r *PortableRuntime) Pin(ctx context.Context, poolName, id string) error {
 
 // Resurvey refreshes a pool's measurements using its original bound routes.
 func (r *PortableRuntime) Resurvey(ctx context.Context, name string) error {
+	r.generationMu.Lock()
+	defer r.generationMu.Unlock()
 	operation, p, done, err := r.control(ctx, name)
 	if err != nil {
 		return err
@@ -293,14 +311,21 @@ func (r *PortableRuntime) Close() error {
 		}
 		r.mu.Unlock()
 		r.surveys.Wait()
-		r.recoveries.Wait()
 		r.controls.Wait()
+		r.recoveries.Wait()
+		r.retirements.Wait()
 		for _, p := range r.pools {
 			p.pool.CloseUDP()
 		}
+		r.registry.mu.Lock()
+		generation := r.registry.generation
+		if generation != nil {
+			generation.Seal()
+		}
+		r.registry.mu.Unlock()
 		r.closeErr = r.instance.Close()
-		if r.batch != nil {
-			if err := r.batch.Close(); r.closeErr == nil {
+		if generation != nil {
+			if err := generation.Retire(r.runtimeCtx); r.closeErr == nil {
 				r.closeErr = err
 			}
 		}

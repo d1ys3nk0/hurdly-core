@@ -5,16 +5,19 @@ import (
 	"context"
 	"crypto/x509"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/d1ys3nk0/hurdly/app/internal/config"
+	"github.com/d1ys3nk0/hurdly/app/internal/routing"
 	"github.com/d1ys3nk0/hurdly/app/internal/source"
 )
 
@@ -127,5 +130,205 @@ func TestRuntimeRequalifiesRestoredSnapshot(t *testing.T) {
 		if err := rt.Close(); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestRefreshSourcesReplacesOnlyQualifiedMembership(t *testing.T) {
+	makeExit := func() *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			c, b, err := w.(http.Hijacker).Hijack()
+			if err != nil {
+				return
+			}
+			defer c.Close()
+			fmt.Fprint(c, "HTTP/1.1 200 Connection Established\r\n\r\n")
+			req, err := http.ReadRequest(bufio.NewReader(b))
+			if err != nil {
+				return
+			}
+			req.Body.Close()
+			fmt.Fprint(c, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx")
+		}))
+	}
+	first, second := makeExit(), makeExit()
+	defer first.Close()
+	defer second.Close()
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "source")
+	if err := os.WriteFile(path, []byte(first.URL), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HURDLY_SOURCE_STATE_FILE", filepath.Join(dir, "state"))
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := listener.Addr().String()
+	listener.Close()
+	cfg := &config.Config{Sources: []config.Source{{Name: "s", Path: path}}, HealthProfiles: []config.HealthProfile{{Name: "h", Rounds: 1, Successes: 1, Targets: []config.HealthTarget{{URL: "http://example.test/", Bytes: 1}}}}, Pools: []config.Pool{{Name: "p", Sources: []string{"s"}, HealthProfile: "h"}}, Policies: []config.Policy{{Name: "r"}}, Listeners: []config.Listener{{Name: "l", Type: "http", Listen: addr, Pool: "p", Policy: "r", AllowedSources: []string{"127.0.0.0/8"}}}}
+	rt, err := StartPortableRuntime(context.Background(), cfg, PortableOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		snap, _ := rt.Snapshot("p")
+		if snap.Complete && len(snap.Active) == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("initial qualification")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	nodes, err := source.Import(context.Background(), []source.Input{{Name: "s", Data: []byte(second.URL)}}, source.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous, _ := rt.Snapshot("p")
+	if err := os.WriteFile(path, []byte("not a supported source"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.RefreshSources(context.Background()); err == nil {
+		t.Fatal("invalid source accepted")
+	}
+	afterFailure, _ := rt.Snapshot("p")
+	if len(afterFailure.Active) != 1 || afterFailure.Active[0].ID != previous.Active[0].ID {
+		t.Fatal("source failure replaced working generation")
+	}
+	if err := os.WriteFile(path, []byte("http://127.0.0.1:1"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.RefreshSources(context.Background()); err == nil {
+		t.Fatal("unhealthy replacement accepted")
+	}
+	afterFailure, _ = rt.Snapshot("p")
+	if len(afterFailure.Active) != 1 || afterFailure.Active[0].ID != previous.Active[0].ID {
+		t.Fatal("qualification failure replaced working generation")
+	}
+	if err := os.WriteFile(path, []byte(second.URL), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.RefreshSources(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	snap, _ := rt.Snapshot("p")
+	if len(snap.Active) != 1 || snap.Active[0].ID != nodes[0].ID {
+		t.Fatalf("new membership not active: %+v", snap)
+	}
+}
+
+func TestRefreshDrainsHeldTCPFlow(t *testing.T) {
+	makeExit := func() *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			c, b, err := w.(http.Hijacker).Hijack()
+			if err != nil {
+				return
+			}
+			defer c.Close()
+			fmt.Fprint(c, "HTTP/1.1 200 Connection Established\r\n\r\n")
+			line, err := b.ReadString('\n')
+			if err != nil {
+				return
+			}
+			if strings.HasPrefix(line, "GET ") {
+				for {
+					h, err := b.ReadString('\n')
+					if err != nil || h == "\r\n" {
+						break
+					}
+				}
+				fmt.Fprint(c, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx")
+				return
+			}
+			fmt.Fprint(c, line)
+			_, _ = io.Copy(c, b)
+		}))
+	}
+	first, second := makeExit(), makeExit()
+	defer first.Close()
+	defer second.Close()
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "source")
+	if err := os.WriteFile(path, []byte(first.URL), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HURDLY_SOURCE_STATE_FILE", filepath.Join(dir, "state"))
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := listener.Addr().String()
+	listener.Close()
+	cfg := &config.Config{Sources: []config.Source{{Name: "s", Path: path}}, HealthProfiles: []config.HealthProfile{{Name: "h", Rounds: 1, Successes: 1, Targets: []config.HealthTarget{{URL: "http://example.test/", Bytes: 1}}}}, Pools: []config.Pool{{Name: "p", Sources: []string{"s"}, HealthProfile: "h"}}, Policies: []config.Policy{{Name: "r"}}, Listeners: []config.Listener{{Name: "l", Type: "http", Listen: addr, Pool: "p", Policy: "r", AllowedSources: []string{"127.0.0.0/8"}}}}
+	events := make(chan string, 8)
+	rt, err := StartPortableRuntime(context.Background(), cfg, PortableOptions{OnSelected: func(_ routing.Decision, id string) { events <- id }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+	rt.drainTimeout = 500 * time.Millisecond
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		snap, _ := rt.Snapshot("p")
+		if snap.Complete && len(snap.Active) == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("initial qualification")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	connect := func() (net.Conn, *bufio.Reader) {
+		c, err := net.DialTimeout("tcp", addr, time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fmt.Fprint(c, "CONNECT example.test:80 HTTP/1.1\r\nHost: example.test:80\r\n\r\n")
+		b := bufio.NewReader(c)
+		response, err := http.ReadResponse(b, &http.Request{Method: "CONNECT"})
+		if err != nil || response.StatusCode != 200 {
+			t.Fatalf("connect: %v", err)
+		}
+		return c, b
+	}
+	old, oldReader := connect()
+	defer old.Close()
+	oldID := <-events
+	fmt.Fprint(old, "old\n")
+	if line, err := oldReader.ReadString('\n'); err != nil || line != "old\n" {
+		t.Fatalf("old flow: %q %v", line, err)
+	}
+	if err := os.WriteFile(path, []byte(second.URL), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.RefreshSources(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	newer, newReader := connect()
+	defer newer.Close()
+	newID := <-events
+	if newID == oldID {
+		t.Fatal("new flow retained removed exit")
+	}
+	fmt.Fprint(old, "still\n")
+	if line, err := oldReader.ReadString('\n'); err != nil || line != "still\n" {
+		t.Fatalf("old flow interrupted before deadline: %q %v", line, err)
+	}
+	old.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if _, err := oldReader.ReadString('\n'); err == nil {
+		t.Fatal("old flow survived deadline")
+	}
+	fmt.Fprint(newer, "new\n")
+	newer.SetReadDeadline(time.Now().Add(time.Second))
+	if line, err := newReader.ReadString('\n'); err != nil || line != "new\n" {
+		t.Fatalf("new flow lost: %q %v", line, err)
 	}
 }
