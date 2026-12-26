@@ -419,7 +419,7 @@ func TestUDPStrategiesExcludeTCPOnlyCandidate(t *testing.T) {
 			}
 			addr := l.Addr().String()
 			l.Close()
-			cfg := &config.Config{Sources: []config.Source{{Name: "s", Path: path}}, HealthProfiles: []config.HealthProfile{{Name: "h", Rounds: 1, Successes: 1, Targets: []config.HealthTarget{{URL: "http://" + fixture.EchoAddress, Bytes: 2}}, UDP: &config.HealthUDPProbe{Address: fixture.EchoAddress, Request: "probe", Expected: "probe", TimeoutMS: 250}}}, Pools: []config.Pool{{Name: "p", Sources: []string{"s"}, HealthProfile: "h", Strategy: mode}}, Policies: []config.Policy{{Name: "r"}}, Listeners: []config.Listener{{Name: "l", Type: "socks5", Listen: addr, Pool: "p", Policy: "r", UDP: true, AllowedSources: []string{"127.0.0.0/8"}}}}
+			cfg := &config.Config{Sources: []config.Source{{Name: "s", Path: path}}, HealthProfiles: []config.HealthProfile{{Name: "h", Rounds: 1, Successes: 1, Targets: []config.HealthTarget{{URL: "http://" + fixture.EchoAddress, Bytes: 2}}, UDP: &config.HealthUDPProbe{Address: fixture.EchoAddress, Request: "probe", Expected: "probe", TimeoutMS: 250}}}, Pools: []config.Pool{{Name: "p", Sources: []string{"s"}, HealthProfile: "h", Strategy: mode}}, Policies: []config.Policy{{Name: "r"}}, Listeners: []config.Listener{{Name: "l", Type: "socks5", Listen: addr, Pool: "p", Policy: "r", UDP: true, UDPTimeoutSeconds: 1, AllowedSources: []string{"127.0.0.0/8"}}}}
 			events := make(chan string, 20)
 			rt, err := engine.StartPortableRuntime(context.Background(), cfg, engine.PortableOptions{OnSelected: func(_ routing.Decision, id string) { events <- id }})
 			if err != nil {
@@ -485,10 +485,21 @@ func TestUDPStrategiesExcludeTCPOnlyCandidate(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+
+			first, e := openUDPAssociation(addr)
+			if e != nil {
+				t.Fatal(e)
+			}
+			defer first.Close()
+			second, e := openUDPAssociation(addr)
+			if e != nil {
+				t.Fatal(e)
+			}
+			defer second.Close()
 			results := make(chan error, 2)
 			start := make(chan struct{})
-			for i := 0; i < 2; i++ {
-				go func() { <-start; results <- exchangeUDPAssociation(addr, fixture.EchoAddress) }()
+			for _, association := range []*heldUDPAssociation{first, second} {
+				go func(a *heldUDPAssociation) { <-start; results <- a.exchange(fixture.EchoAddress) }(association)
 			}
 			close(start)
 			for i := 0; i < 2; i++ {
@@ -506,6 +517,34 @@ func TestUDPStrategiesExcludeTCPOnlyCandidate(t *testing.T) {
 					t.Fatal("selection not observed")
 				}
 			}
+			// The live control sockets are deliberately retained while idle expiry frees both relay ports.
+			ports := []int{first.udp.RemoteAddr().(*net.UDPAddr).Port, second.udp.RemoteAddr().(*net.UDPAddr).Port}
+			for _, port := range ports {
+				until := time.Now().Add(3 * time.Second)
+				for {
+					probe, e := net.ListenPacket("udp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+					if e == nil {
+						probe.Close()
+						break
+					}
+					if time.Now().After(until) {
+						t.Fatalf("%s idle relay %d not released", mode, port)
+					}
+					time.Sleep(10 * time.Millisecond)
+				}
+			}
+			if e := exchangeUDPAssociation(addr, fixture.EchoAddress); e != nil {
+				t.Fatalf("%s cannot reacquire after idle: %v", mode, e)
+			}
+			select {
+			case id := <-events:
+				if id != udpID {
+					t.Fatalf("wrong exit after idle: %s", id)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("selection after idle missing")
+			}
+
 		})
 	}
 }
@@ -835,25 +874,55 @@ func TestUDPLeastConnectionsKeepsSessionsAndReleasesLoads(t *testing.T) {
 	first.Close()
 	// Keep the second lease active while waiting for the first control close to release its load.
 	deadline = time.Now().Add(time.Second)
+	var third *heldUDPAssociation
 	for {
-		third, e := openUDPAssociation(addr)
+		candidate, e := openUDPAssociation(addr)
 		if e != nil {
 			t.Fatal(e)
 		}
-		e = third.exchange(a.EchoAddress)
-		if e != nil {
-			third.Close()
+		if e = candidate.exchange(a.EchoAddress); e != nil {
+			candidate.Close()
 			t.Fatal(e)
 		}
 		id3 := <-events
-		third.Close()
 		if id3 == id1 {
+			third = candidate
 			break
 		}
+		candidate.Close()
 		if time.Now().After(deadline) {
 			t.Fatalf("closed association load not released; selected %s", id3)
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+	defer third.Close()
+	// Keep the second session busy while the third is allowed to expire.
+	idlePort := third.udp.RemoteAddr().(*net.UDPAddr).Port
+	deadline = time.Now().Add(3 * time.Second)
+	for {
+		if err = second.exchange(a.EchoAddress); err != nil {
+			t.Fatalf("healthy session interrupted: %v", err)
+		}
+		probe, e := net.ListenPacket("udp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(idlePort)))
+		if e == nil {
+			probe.Close()
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("idle association did not expire")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	fourth, e := openUDPAssociation(addr)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer fourth.Close()
+	if e = fourth.exchange(a.EchoAddress); e != nil {
+		t.Fatal(e)
+	}
+	if id4 := <-events; id4 != id1 {
+		t.Fatalf("idle load not released: %s", id4)
 	}
 }
 
