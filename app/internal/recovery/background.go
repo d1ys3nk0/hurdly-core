@@ -29,7 +29,21 @@ func NewController(p *pool.Pool, cfg pool.Config, bound []candidateroute.Candida
 		return nil, errors.New("invalid recovery schedule")
 	}
 	cfg.Profile.Targets = append(cfg.Profile.Targets[:0:0], cfg.Profile.Targets...)
-	return &Controller{pool: p, cfg: cfg, bound: append([]candidateroute.Candidate(nil), bound...), reference: ref, interval: interval, cooldown: cooldown, quarantine: make(map[string]time.Time)}, nil
+	controller := &Controller{pool: p, cfg: cfg, bound: append([]candidateroute.Candidate(nil), bound...), reference: ref, interval: interval, cooldown: cooldown, quarantine: make(map[string]time.Time)}
+	snapshot := p.Snapshot()
+	present := make(map[string]bool)
+	for _, m := range snapshot.Active {
+		present[m.ID] = true
+	}
+	for _, m := range snapshot.Reserve {
+		present[m.ID] = true
+	}
+	for _, candidate := range bound {
+		if !present[candidate.ID()] {
+			controller.quarantine[candidate.ID()] = time.Now().Add(cooldown)
+		}
+	}
+	return controller, nil
 }
 
 // Step is rate limited even when called manually. A failed or incomplete round
@@ -91,6 +105,28 @@ func (c *Controller) Step(ctx context.Context) error {
 			c.quarantine[candidate.ID()] = time.Now().Add(c.cooldown)
 			if ctx.Err() != nil {
 				return ctx.Err()
+			}
+		}
+	}
+	// A reserve may have failed during complete loss. Requalify it before
+	// filling a vacancy, without disturbing retained active members.
+	snapshot := c.pool.Snapshot()
+	for _, m := range snapshot.Reserve {
+		if len(c.pool.Snapshot().Active) >= c.cfg.ActiveLimit {
+			break
+		}
+		if _, waiting := c.quarantine[m.ID]; waiting {
+			continue
+		}
+		for _, candidate := range c.bound {
+			if candidate.ID() == m.ID {
+				if err := c.pool.Readmit(ctx, c.cfg, candidate, c.pool.Snapshot().Generation); err != nil {
+					c.quarantine[m.ID] = time.Now().Add(c.cooldown)
+					if ctx.Err() != nil {
+						return ctx.Err()
+					}
+				}
+				break
 			}
 		}
 	}

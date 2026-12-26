@@ -18,11 +18,22 @@ func (p *Pool) Readmit(ctx context.Context, c Config, candidate candidateroute.C
 		p.mu.Unlock()
 		return errors.New("stale or incompatible readmission")
 	}
-	for _, m := range append(append([]Member(nil), p.snapshot.Active...), p.snapshot.Reserve...) {
+	for _, m := range p.snapshot.Active {
 		if m.ID == candidate.ID() {
 			p.mu.Unlock()
-			return errors.New("candidate already present")
+			return errors.New("candidate already active")
 		}
+	}
+	reserveIndex := -1
+	for i, m := range p.snapshot.Reserve {
+		if m.ID == candidate.ID() {
+			reserveIndex = i
+			break
+		}
+	}
+	if reserveIndex >= 0 && len(p.snapshot.Active) >= c.ActiveLimit {
+		p.mu.Unlock()
+		return errors.New("pool already full")
 	}
 	p.running = true
 	p.mu.Unlock()
@@ -57,6 +68,9 @@ func (p *Pool) Readmit(ctx context.Context, c Config, candidate candidateroute.C
 	defer p.mu.Unlock()
 	if p.snapshot.Generation != generation || !candidate.Open() {
 		return errors.New("pool changed during qualification")
+	}
+	if reserveIndex >= 0 {
+		p.snapshot.Reserve = append(p.snapshot.Reserve[:reserveIndex], p.snapshot.Reserve[reserveIndex+1:]...)
 	}
 	m := Member{ID: candidate.ID(), Median: median}
 	if len(p.snapshot.Active) < c.ActiveLimit {
