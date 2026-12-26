@@ -60,11 +60,14 @@ func (h HealthProfile) Profile() health.Profile {
 }
 
 type Pool struct {
-	Name          string   `json:"name"`
-	Sources       []string `json:"sources"`
-	HealthProfile string   `json:"health_profile"`
-	Affinity      string   `json:"affinity,omitempty"`
-	Strategy      string   `json:"strategy,omitempty"`
+	Name             string   `json:"name"`
+	Sources          []string `json:"sources"`
+	HealthProfile    string   `json:"health_profile"`
+	Affinity         string   `json:"affinity,omitempty"`
+	Strategy         string   `json:"strategy,omitempty"`
+	StickyStrict     bool     `json:"sticky_strict,omitempty"`
+	StickyTTLSeconds int      `json:"sticky_ttl_seconds,omitempty"`
+	StickyMaxEntries int      `json:"sticky_max_entries,omitempty"`
 }
 type Rule struct {
 	Name         string `json:"name,omitempty"`
@@ -259,9 +262,12 @@ func (c *Config) validate() error {
 			seen[s] = true
 		}
 		switch p.Strategy {
-		case "", "failover", "fastest", "round-robin", "manual", "least-connections", "weighted":
+		case "", "failover", "fastest", "round-robin", "manual", "least-connections", "weighted", "sticky":
 		default:
 			return fmt.Errorf("pools[%d]: invalid strategy", i)
+		}
+		if p.StickyTTLSeconds < 0 || p.StickyTTLSeconds > 86400 || p.StickyMaxEntries < 0 || p.StickyMaxEntries > 100000 {
+			return fmt.Errorf("pools[%d]: invalid sticky limits", i)
 		}
 		switch p.Affinity {
 		case "", "source-ip", "username", "destination", "source-ip-destination":

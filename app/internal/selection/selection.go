@@ -23,6 +23,7 @@ type Selector struct {
 	candidates    map[string]candidateroute.Candidate
 	loads         map[string]uint64
 	credits       map[string]int64
+	sticky        stickyState
 }
 
 // New binds selection to the same candidate routes and pool used for qualification.
@@ -31,7 +32,7 @@ func New(mode string, p *pool.Pool, candidates []candidateroute.Candidate) (*Sel
 		return nil, errors.New("invalid selection configuration")
 	}
 	switch mode {
-	case "failover", "fastest", "round-robin", "manual", "least-connections", "weighted":
+	case "failover", "fastest", "round-robin", "manual", "least-connections", "weighted", "sticky":
 	default:
 		return nil, errors.New("invalid selection mode")
 	}
@@ -74,8 +75,18 @@ func (s *Selector) selectLocked() (candidateroute.Candidate, error) {
 
 // Acquire binds one flow to an eligible candidate until release. Release is idempotent.
 func (s *Selector) Acquire() (candidateroute.Candidate, func(), error) {
+	return s.AcquireFlow(Flow{})
+}
+
+func (s *Selector) AcquireFlow(flow Flow) (candidateroute.Candidate, func(), error) {
 	s.mu.Lock()
-	c, err := s.selectLocked()
+	var c candidateroute.Candidate
+	var err error
+	if s.mode == "sticky" {
+		c, err = s.selectSticky(flow)
+	} else {
+		c, err = s.selectLocked()
+	}
 	if err != nil {
 		s.mu.Unlock()
 		return candidateroute.Candidate{}, nil, err

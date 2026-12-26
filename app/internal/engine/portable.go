@@ -73,7 +73,7 @@ func (d *portableDispatcher) NewConnection(ctx context.Context, conn net.Conn, m
 			_ = N.CloseOnHandshakeFailure(conn, close, errors.New("route unavailable"))
 			return
 		}
-		candidate, release, err := selector.Acquire()
+		candidate, release, err := selector.AcquireFlow(selection.Flow{Source: m.Source.Addr, Username: m.User, Destination: m.Destination.AddrString(), Port: m.Destination.Port})
 		if err != nil {
 			_ = N.CloseOnHandshakeFailure(conn, close, errors.New("route unavailable"))
 			return

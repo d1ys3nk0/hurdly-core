@@ -176,6 +176,9 @@ func (r *PortableRuntime) prepare(ctx context.Context, c *config.Config, registr
 		if err != nil {
 			return
 		}
+		if mode == "sticky" {
+			sel.ConfigureSticky(pc.Affinity, pc.StickyStrict, time.Duration(pc.StickyTTLSeconds)*time.Second, pc.StickyMaxEntries)
+		}
 		prepared[pc.Name] = &runtimePool{pool: p, cfg: cfg, candidates: members, selector: sel}
 		selectors[pc.Name] = sel
 	}
