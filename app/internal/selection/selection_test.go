@@ -100,6 +100,26 @@ func TestQualifiedRotationAndManualPin(t *testing.T) {
 	if x.ID() == y.ID() || x.ID() != z.ID() {
 		t.Fatal("rotation did not cycle over both eligible candidates")
 	}
+	least, err := selection.New("least-connections", p, candidates)
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstLease, releaseFirst, err := least.Acquire()
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondLease, releaseSecond, err := least.Acquire()
+	if err != nil || firstLease.ID() == secondLease.ID() {
+		t.Fatal("occupied exit was not avoided")
+	}
+	releaseFirst()
+	releaseFirst()
+	thirdLease, releaseThird, err := least.Acquire()
+	if err != nil || thirdLease.ID() != firstLease.ID() {
+		t.Fatal("released exit was not reused")
+	}
+	releaseSecond()
+	releaseThird()
 	manual, err := selection.New("manual", p, candidates)
 	if err != nil {
 		t.Fatal(err)

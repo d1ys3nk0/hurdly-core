@@ -20,6 +20,7 @@ type Selector struct {
 	next          uint64
 	pool          *pool.Pool
 	candidates    map[string]candidateroute.Candidate
+	loads         map[string]uint64
 }
 
 // New binds selection to the same candidate routes and pool used for qualification.
@@ -28,11 +29,11 @@ func New(mode string, p *pool.Pool, candidates []candidateroute.Candidate) (*Sel
 		return nil, errors.New("invalid selection configuration")
 	}
 	switch mode {
-	case "failover", "fastest", "round-robin", "manual":
+	case "failover", "fastest", "round-robin", "manual", "least-connections":
 	default:
 		return nil, errors.New("invalid selection mode")
 	}
-	s := &Selector{mode: mode, pool: p, candidates: make(map[string]candidateroute.Candidate)}
+	s := &Selector{mode: mode, pool: p, candidates: make(map[string]candidateroute.Candidate), loads: make(map[string]uint64)}
 	for i, c := range candidates {
 		if !c.Open() || (i > 0 && !c.SameBatch(candidates[0])) || s.candidates[c.ID()].ID() != "" {
 			return nil, errors.New("invalid candidate batch")
@@ -46,6 +47,10 @@ func New(mode string, p *pool.Pool, candidates []candidateroute.Candidate) (*Sel
 func (s *Selector) Select() (candidateroute.Candidate, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.selectLocked()
+}
+
+func (s *Selector) selectLocked() (candidateroute.Candidate, error) {
 	snapshot := s.pool.Snapshot()
 	active := snapshot.Active[:0]
 	for _, member := range snapshot.Active {
@@ -65,6 +70,29 @@ func (s *Selector) Select() (candidateroute.Candidate, error) {
 	return c, nil
 }
 
+// Acquire binds one flow to an eligible candidate until release. Release is idempotent.
+func (s *Selector) Acquire() (candidateroute.Candidate, func(), error) {
+	s.mu.Lock()
+	c, err := s.selectLocked()
+	if err != nil {
+		s.mu.Unlock()
+		return candidateroute.Candidate{}, nil, err
+	}
+	s.loads[c.ID()]++
+	s.mu.Unlock()
+	var once sync.Once
+	return c, func() {
+		once.Do(func() {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			s.loads[c.ID()]--
+			if s.loads[c.ID()] == 0 {
+				delete(s.loads, c.ID())
+			}
+		})
+	}, nil
+}
+
 func (s *Selector) selectID(snapshot pool.Snapshot) (string, error) {
 	ids := make([]string, 0, len(snapshot.Active))
 	for _, m := range snapshot.Active {
@@ -82,6 +110,15 @@ func (s *Selector) selectID(snapshot pool.Snapshot) (string, error) {
 		return false
 	}
 	switch s.mode {
+	case "least-connections":
+		sort.Strings(ids)
+		best := ids[0]
+		for _, id := range ids[1:] {
+			if s.loads[id] < s.loads[best] {
+				best = id
+			}
+		}
+		return best, nil
 	case "manual":
 		if !contains(s.current) {
 			return "", ErrUnavailable
