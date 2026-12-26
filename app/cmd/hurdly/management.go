@@ -42,7 +42,7 @@ func (m *managedRuntime) Decide(inbound, destination string) routing.Decision {
 func (m *managedRuntime) Snapshot(context.Context) (management.Snapshot, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	s := management.Snapshot{Running: true, SourceFailures: m.runtime.SourceFailures()}
+	s := management.Snapshot{Running: true, SourceFailures: m.runtime.SourceFailures(), BlockedReasons: m.runtime.BlockedReasons()}
 	for _, p := range m.cfg.Policies {
 		action := p.DefaultAction
 		if action == "" {

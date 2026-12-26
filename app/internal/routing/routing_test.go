@@ -34,3 +34,23 @@ func TestDestinationPortDoesNotChangePolicy(t *testing.T) {
 		}
 	}
 }
+
+func TestProxyDecisionCarriesExplicitFallbackAcrossReload(t *testing.T) {
+	disabled := false
+	c := &config.Config{Policies: []config.Policy{{Name: "p", KillSwitch: &disabled, Fallback: "direct"}}, Listeners: []config.Listener{{Name: "in", Policy: "p", Pool: "pool"}}}
+	r, err := routing.New(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := r.Decide("in", "example.test"); !d.AllowDirectFallback {
+		t.Fatal("explicit fallback missing from proxy decision")
+	}
+	c.Policies[0].KillSwitch = nil
+	r, err = routing.New(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := r.Decide("in", "example.test"); d.AllowDirectFallback {
+		t.Fatal("enabled kill switch allowed fallback")
+	}
+}

@@ -13,6 +13,7 @@ import (
 type Decision struct {
 	Action, Pool, Inbound, Rule, Destination string
 	Generation                               uint64
+	AllowDirectFallback                      bool
 }
 
 // Decider is the live route selection boundary used by the engine.
@@ -28,8 +29,9 @@ type rule struct {
 	action string
 }
 type policy struct {
-	rules    []rule
-	fallback string
+	rules               []rule
+	fallback            string
+	allowDirectFallback bool
 }
 type inbound struct {
 	pool   string
@@ -61,7 +63,7 @@ func New(c *config.Config) (*Router, error) {
 		if !valid(fallback) {
 			return nil, fmt.Errorf("invalid default action")
 		}
-		compiled := policy{fallback: fallback}
+		compiled := policy{fallback: fallback, allowDirectFallback: !p.KillSwitchEnabled() && p.Fallback == "direct"}
 		for i, r := range p.Rules {
 			count := 0
 			for _, value := range []string{r.Domain, r.DomainSuffix, r.IP, r.CIDR} {
@@ -136,7 +138,7 @@ func (r *Router) Decide(name, destination string) Decision {
 		}
 	}
 	if action == "proxy" {
-		return Decision{Action: action, Pool: in.pool, Inbound: name, Rule: matched, Destination: key, Generation: r.generation}
+		return Decision{Action: action, Pool: in.pool, Inbound: name, Rule: matched, Destination: key, Generation: r.generation, AllowDirectFallback: in.policy.allowDirectFallback}
 	}
 	return Decision{Action: action, Inbound: name, Rule: matched, Destination: key, Generation: r.generation}
 }

@@ -38,11 +38,12 @@ type Policy struct {
 	Fallback      string `json:"fallback"`
 }
 type Snapshot struct {
-	SourceFailures int      `json:"source_failures"`
-	Policies       []Policy `json:"policies"`
-	Running        bool     `json:"running"`
-	Pools          []Pool   `json:"pools"`
-	Servers        []Server `json:"servers"`
+	SourceFailures int               `json:"source_failures"`
+	BlockedReasons map[string]uint64 `json:"blocked_reasons"`
+	Policies       []Policy          `json:"policies"`
+	Running        bool              `json:"running"`
+	Pools          []Pool            `json:"pools"`
+	Servers        []Server          `json:"servers"`
 }
 type Selection struct {
 	Pool   string `json:"pool"`

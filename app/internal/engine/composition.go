@@ -42,6 +42,7 @@ type PortableRuntime struct {
 	recoveryInterval time.Duration
 	drainTimeout     time.Duration
 	registry         *selectorRegistry
+	blocked          *blockedCounters
 	config           *config.Config
 	statePath        string
 	sourceOptions    source.Options
@@ -67,12 +68,14 @@ func startPortableRuntimeWithSourceOptions(ctx context.Context, c *config.Config
 		return nil, err
 	}
 	registry := &selectorRegistry{values: map[string]*selection.Selector{}}
+	counters := &blockedCounters{values: map[string]uint64{}}
+	options.blocked = counters
 	instance, err := startPortable(ctx, c, nil, registry, options)
 	if err != nil {
 		return nil, err
 	}
 	runCtx, cancel := context.WithCancel(ctx)
-	r := &PortableRuntime{instance: instance, cancel: cancel, runtimeCtx: runCtx, recoveryInterval: interval, drainTimeout: 30 * time.Second, registry: registry, config: c, statePath: os.Getenv("HURDLY_SOURCE_STATE_FILE"), sourceOptions: sourceOpts, pools: map[string]*runtimePool{}}
+	r := &PortableRuntime{instance: instance, cancel: cancel, runtimeCtx: runCtx, recoveryInterval: interval, drainTimeout: 30 * time.Second, registry: registry, blocked: counters, config: c, statePath: os.Getenv("HURDLY_SOURCE_STATE_FILE"), sourceOptions: sourceOpts, pools: map[string]*runtimePool{}}
 	for _, p := range c.Pools {
 		r.pools[p.Name] = &runtimePool{pool: new(pool.Pool)}
 	}
@@ -357,4 +360,15 @@ func (r *PortableRuntime) ManualPin(name string) string {
 		return ""
 	}
 	return p.selector.ManualPin()
+}
+
+// BlockedReasons returns process-lifetime counts without destination information.
+func (r *PortableRuntime) BlockedReasons() map[string]uint64 {
+	r.blocked.mu.Lock()
+	defer r.blocked.mu.Unlock()
+	out := make(map[string]uint64, len(r.blocked.values))
+	for k, v := range r.blocked.values {
+		out[k] = v
+	}
+	return out
 }
