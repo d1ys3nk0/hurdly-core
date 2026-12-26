@@ -1,7 +1,9 @@
-*
+**
 !go.mod
 !go.sum
 !cmd/
-!cmd/**
+!cmd/**/
+!cmd/**/*.go
 !internal/
-!internal/**
+!internal/**/
+!internal/**/*.go
