@@ -37,7 +37,15 @@ type Policy struct {
 	KillSwitch    bool   `json:"kill_switch"`
 	Fallback      string `json:"fallback"`
 }
+type InboundPolicy struct {
+	Name              string `json:"name"`
+	Policy            string `json:"policy"`
+	Pool              string `json:"pool"`
+	KillSwitch        bool   `json:"kill_switch"`
+	EffectiveFallback string `json:"effective_fallback"`
+}
 type Snapshot struct {
+	Inbounds       []InboundPolicy   `json:"inbounds"`
 	SourceFailures int               `json:"source_failures"`
 	BlockedReasons map[string]uint64 `json:"blocked_reasons"`
 	Policies       []Policy          `json:"policies"`

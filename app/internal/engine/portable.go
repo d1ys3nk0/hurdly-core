@@ -40,6 +40,7 @@ type portableDispatcher struct {
 	udpEnabled      map[string]bool
 	fallbackAllowed map[string]bool
 	blocked         *blockedCounters
+	fallbackFlows   *fallbackRegistry
 }
 
 func (d *portableDispatcher) DialContext(context.Context, string, M.Socksaddr) (net.Conn, error) {
@@ -89,7 +90,7 @@ func (d *portableDispatcher) NewConnection(ctx context.Context, conn net.Conn, m
 				return
 			}
 			if d.directFallback(decision) {
-				d.directTCP(ctx, conn, m, close)
+				d.directTCP(ctx, conn, m, close, decision)
 				return
 			}
 			d.block("pool_unavailable")
@@ -109,7 +110,7 @@ func (d *portableDispatcher) NewConnection(ctx context.Context, conn net.Conn, m
 		if err != nil {
 			release()
 			if d.directFallback(decision) {
-				d.directTCP(ctx, conn, m, close)
+				d.directTCP(ctx, conn, m, close, decision)
 				return
 			}
 			d.block("pool_unavailable")
@@ -145,7 +146,7 @@ func (d *portableDispatcher) NewConnection(ctx context.Context, conn net.Conn, m
 	target, ok := d.out.Outbound(tag)
 	if !ok || tag == "" {
 		if decision.Action == "proxy" && d.directFallback(decision) {
-			d.directTCP(ctx, conn, m, close)
+			d.directTCP(ctx, conn, m, close, decision)
 			return
 		}
 		if decision.Action == "proxy" {
@@ -173,7 +174,12 @@ func (d *portableDispatcher) block(reason string) {
 func (d *portableDispatcher) directFallback(v routing.Decision) bool {
 	return v.AllowDirectFallback && d.fallbackAllowed[v.Inbound]
 }
-func (d *portableDispatcher) directTCP(ctx context.Context, conn net.Conn, m adapter.InboundContext, close N.CloseHandlerFunc) {
+func (d *portableDispatcher) directTCP(ctx context.Context, conn net.Conn, m adapter.InboundContext, close N.CloseHandlerFunc, decision routing.Decision) {
+	close, ok := d.registerFallback(decision, func() { _ = conn.Close() }, close)
+	if !ok {
+		_ = N.CloseOnHandshakeFailure(conn, close, errors.New("route unavailable"))
+		return
+	}
 	if target, ok := d.out.Outbound("hurdly-direct"); ok {
 		d.connections.NewConnection(ctx, target, conn, m, close)
 		return
@@ -181,13 +187,62 @@ func (d *portableDispatcher) directTCP(ctx context.Context, conn net.Conn, m ada
 	d.block("direct_unavailable")
 	_ = N.CloseOnHandshakeFailure(conn, close, errors.New("route unavailable"))
 }
-func (d *portableDispatcher) directUDP(ctx context.Context, conn N.PacketConn, m adapter.InboundContext, close N.CloseHandlerFunc) {
+func (d *portableDispatcher) directUDP(ctx context.Context, conn N.PacketConn, m adapter.InboundContext, close N.CloseHandlerFunc, decision routing.Decision) {
+	close, ok := d.registerFallback(decision, func() { _ = conn.Close() }, close)
+	if !ok {
+		_ = N.CloseOnHandshakeFailure(conn, close, errors.New("route unavailable"))
+		return
+	}
 	if target, ok := d.out.Outbound("hurdly-direct"); ok {
 		d.connections.NewPacketConnection(ctx, target, conn, m, close)
 		return
 	}
 	d.block("direct_unavailable")
 	_ = N.CloseOnHandshakeFailure(conn, close, errors.New("route unavailable"))
+}
+
+// fallbackRegistry fences fallback registration against policy reload.
+type fallbackRegistry struct {
+	gate  sync.Mutex
+	mu    sync.Mutex
+	next  uint64
+	flows map[uint64]func()
+}
+
+func (d *portableDispatcher) registerFallback(decision routing.Decision, shutdown func(), close N.CloseHandlerFunc) (N.CloseHandlerFunc, bool) {
+	if d.fallbackFlows == nil {
+		return close, true
+	}
+	f := d.fallbackFlows
+	f.gate.Lock()
+	defer f.gate.Unlock()
+	f.mu.Lock()
+	current := d.router.Decide(decision.Inbound, decision.Destination)
+	if current.Generation != decision.Generation || current.Action != "proxy" || !d.directFallback(current) {
+		f.mu.Unlock()
+		return close, false
+	}
+	f.next++
+	id := f.next
+	f.flows[id] = shutdown
+	f.mu.Unlock()
+	return func(err error) {
+		f.mu.Lock()
+		delete(f.flows, id)
+		f.mu.Unlock()
+		if close != nil {
+			close(err)
+		}
+	}, true
+}
+
+// AllowsDirectFallback is the common policy and pool restriction used by dispatch and status.
+func AllowsDirectFallback(policy config.Policy, pool config.Pool) bool {
+	return !policy.KillSwitchEnabled() && policy.Fallback == "direct" && poolAllowsDirectFallback(pool)
+}
+
+func poolAllowsDirectFallback(pool config.Pool) bool {
+	return pool.Strategy != "manual" && !pool.StickyStrict
 }
 
 // destinationPacketConn binds an association to its first routed destination.
@@ -227,7 +282,7 @@ allowed:
 	if decision.Action == "proxy" {
 		if decision.Pool != d.inboundPools[m.Inbound] || d.selectors == nil {
 			if decision.Pool == d.inboundPools[m.Inbound] && d.selectors == nil && d.directFallback(decision) {
-				d.directUDP(ctx, conn, m, close)
+				d.directUDP(ctx, conn, m, close, decision)
 				return
 			}
 			d.block("pool_unavailable")
@@ -252,7 +307,7 @@ allowed:
 				return
 			}
 			if d.directFallback(decision) {
-				d.directUDP(ctx, conn, m, close)
+				d.directUDP(ctx, conn, m, close, decision)
 				return
 			}
 			d.block("pool_unavailable")
@@ -272,7 +327,7 @@ allowed:
 		if err != nil {
 			release()
 			if d.directFallback(decision) {
-				d.directUDP(ctx, conn, m, close)
+				d.directUDP(ctx, conn, m, close, decision)
 				return
 			}
 			d.block("pool_unavailable")
@@ -369,9 +424,10 @@ type selectorRegistry struct {
 }
 
 type PortableOptions struct {
-	blocked    *blockedCounters
-	Decider    routing.Decider
-	OnSelected func(routing.Decision, string)
+	blocked       *blockedCounters
+	fallbackFlows *fallbackRegistry
+	Decider       routing.Decider
+	OnSelected    func(routing.Decision, string)
 }
 
 // StartPortable starts with caller-supplied static pool exits.
@@ -398,7 +454,7 @@ func startPortable(ctx context.Context, c *config.Config, poolExits map[string]j
 	fallbackAllowed := map[string]bool{}
 	for _, l := range c.Listeners {
 		for _, p := range c.Pools {
-			if p.Name == l.Pool && p.Strategy != "manual" && !p.StickyStrict {
+			if p.Name == l.Pool && poolAllowsDirectFallback(p) {
 				fallbackAllowed[l.Name] = true
 			}
 		}
@@ -517,7 +573,7 @@ func startPortable(ctx context.Context, c *config.Config, poolExits map[string]j
 	}
 	registry := include.OutboundRegistry()
 	outbound.Register[struct{}](registry, "hurdly-dispatch", func(ctx context.Context, _ adapter.Router, _ log.ContextLogger, tag string, _ struct{}) (adapter.Outbound, error) {
-		return &portableDispatcher{Adapter: outbound.NewAdapter("hurdly-dispatch", tag, []string{N.NetworkTCP, N.NetworkUDP}, nil), router: decider, selectors: selectors, onSelected: options.OnSelected, out: service.FromContext[adapter.OutboundManager](ctx), connections: service.FromContext[adapter.ConnectionManager](ctx), pools: poolTags, sources: sources, inboundPools: inboundPools, udpEnabled: udpEnabled, fallbackAllowed: fallbackAllowed, blocked: options.blocked}, nil
+		return &portableDispatcher{Adapter: outbound.NewAdapter("hurdly-dispatch", tag, []string{N.NetworkTCP, N.NetworkUDP}, nil), router: decider, selectors: selectors, onSelected: options.OnSelected, out: service.FromContext[adapter.OutboundManager](ctx), connections: service.FromContext[adapter.ConnectionManager](ctx), pools: poolTags, sources: sources, inboundPools: inboundPools, udpEnabled: udpEnabled, fallbackAllowed: fallbackAllowed, blocked: options.blocked, fallbackFlows: options.fallbackFlows}, nil
 	})
 	inboundRegistry := include.InboundRegistry()
 	registerSOCKSUDPRelayInbound(inboundRegistry)

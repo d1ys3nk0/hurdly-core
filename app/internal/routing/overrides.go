@@ -161,7 +161,10 @@ func writeState(path string, data []byte) error {
 }
 
 // Reload validates a new policy configuration while retaining the override layer.
-func (d *Dispatcher) Reload(c *config.Config) error {
+func (d *Dispatcher) Reload(c *config.Config) error { return d.ReloadBeforePublish(c, nil) }
+
+// ReloadBeforePublish invokes before only after validation and before publishing the new snapshot.
+func (d *Dispatcher) ReloadBeforePublish(c *config.Config, before func()) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	raw, err := json.Marshal(c)
@@ -178,6 +181,9 @@ func (d *Dispatcher) Reload(c *config.Config) error {
 	if err != nil {
 		d.base = old
 		return err
+	}
+	if before != nil {
+		before()
 	}
 	d.generation++
 	snapshot.generation = d.generation

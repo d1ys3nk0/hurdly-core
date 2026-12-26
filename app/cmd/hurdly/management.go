@@ -54,6 +54,23 @@ func (m *managedRuntime) Snapshot(context.Context) (management.Snapshot, error) 
 		}
 		s.Policies = append(s.Policies, management.Policy{Name: p.Name, DefaultAction: action, KillSwitch: p.KillSwitchEnabled(), Fallback: fallback})
 	}
+	for _, l := range m.cfg.Listeners {
+		for _, policy := range m.cfg.Policies {
+			if policy.Name != l.Policy {
+				continue
+			}
+			for _, pool := range m.cfg.Pools {
+				if pool.Name != l.Pool {
+					continue
+				}
+				fallback := "block"
+				if engine.AllowsDirectFallback(policy, pool) {
+					fallback = "direct"
+				}
+				s.Inbounds = append(s.Inbounds, management.InboundPolicy{Name: l.Name, Policy: l.Policy, Pool: l.Pool, KillSwitch: policy.KillSwitchEnabled(), EffectiveFallback: fallback})
+			}
+		}
+	}
 	for _, p := range m.cfg.Pools {
 		state, err := m.runtime.Snapshot(p.Name)
 		if err != nil {
@@ -123,7 +140,7 @@ func (m *managedRuntime) Reload(context.Context) error {
 	if !reflect.DeepEqual(oldCopy, newCopy) {
 		return errors.New("reload supports policy changes only")
 	}
-	if err := m.router.Reload(next); err != nil {
+	if err := m.runtime.ReloadPolicy(func(before func()) error { return m.router.ReloadBeforePublish(next, before) }); err != nil {
 		return err
 	}
 	m.cfg = next

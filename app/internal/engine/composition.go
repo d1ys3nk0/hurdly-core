@@ -43,6 +43,7 @@ type PortableRuntime struct {
 	drainTimeout     time.Duration
 	registry         *selectorRegistry
 	blocked          *blockedCounters
+	fallbackFlows    *fallbackRegistry
 	config           *config.Config
 	statePath        string
 	sourceOptions    source.Options
@@ -70,12 +71,13 @@ func startPortableRuntimeWithSourceOptions(ctx context.Context, c *config.Config
 	registry := &selectorRegistry{values: map[string]*selection.Selector{}}
 	counters := &blockedCounters{values: map[string]uint64{}}
 	options.blocked = counters
+	options.fallbackFlows = &fallbackRegistry{flows: map[uint64]func(){}}
 	instance, err := startPortable(ctx, c, nil, registry, options)
 	if err != nil {
 		return nil, err
 	}
 	runCtx, cancel := context.WithCancel(ctx)
-	r := &PortableRuntime{instance: instance, cancel: cancel, runtimeCtx: runCtx, recoveryInterval: interval, drainTimeout: 30 * time.Second, registry: registry, blocked: counters, config: c, statePath: os.Getenv("HURDLY_SOURCE_STATE_FILE"), sourceOptions: sourceOpts, pools: map[string]*runtimePool{}}
+	r := &PortableRuntime{instance: instance, cancel: cancel, runtimeCtx: runCtx, recoveryInterval: interval, drainTimeout: 30 * time.Second, registry: registry, blocked: counters, fallbackFlows: options.fallbackFlows, config: c, statePath: os.Getenv("HURDLY_SOURCE_STATE_FILE"), sourceOptions: sourceOpts, pools: map[string]*runtimePool{}}
 	for _, p := range c.Pools {
 		r.pools[p.Name] = &runtimePool{pool: new(pool.Pool)}
 	}
@@ -371,4 +373,20 @@ func (r *PortableRuntime) BlockedReasons() map[string]uint64 {
 		out[k] = v
 	}
 	return out
+}
+
+// ReloadPolicy fences fallback registration while a validated routing snapshot is published.
+func (r *PortableRuntime) ReloadPolicy(reload func(before func()) error) error {
+	f := r.fallbackFlows
+	f.gate.Lock()
+	defer f.gate.Unlock()
+	return reload(func() {
+		f.mu.Lock()
+		flows := f.flows
+		f.flows = map[uint64]func(){}
+		f.mu.Unlock()
+		for _, closeFlow := range flows {
+			closeFlow()
+		}
+	})
 }
