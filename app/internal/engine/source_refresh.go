@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"reflect"
 	"time"
 
 	"github.com/d1ys3nk0/hurdly/app/internal/candidateroute"
@@ -30,9 +31,13 @@ func (r *PortableRuntime) prepareWithSourceState(ctx context.Context, c *config.
 		return
 	}
 	defer manager.Close()
+	prior := manager.Snapshot()
+	var fetched []source.Candidate
 	attempted := false
+	qualificationFailed := false
 	err = manager.RefreshPrepared(ctx, func(nodes []source.Candidate) error {
 		attempted = true
+		fetched = nodes
 		r.prepareCandidates(ctx, c, registry, nodes, 0)
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -41,6 +46,7 @@ func (r *PortableRuntime) prepareWithSourceState(ctx context.Context, c *config.
 		defer r.mu.RUnlock()
 		for _, p := range r.pools {
 			if len(p.pool.Snapshot().Active) == 0 {
+				qualificationFailed = true
 				return errors.New("initial pool has no qualified members")
 			}
 		}
@@ -53,8 +59,83 @@ func (r *PortableRuntime) prepareWithSourceState(ctx context.Context, c *config.
 			r.mu.Unlock()
 		}
 		if !attempted && ctx.Err() == nil {
-			r.prepareCandidates(ctx, c, registry, manager.Snapshot(), len(c.Sources))
+			r.prepareCandidates(ctx, c, registry, prior, len(c.Sources))
+		} else if qualificationFailed && ctx.Err() == nil && len(prior) > 0 && !reflect.DeepEqual(prior, fetched) && !errors.Is(err, sourcestate.ErrDurability) {
+			r.restorePriorGeneration(ctx, c, registry, prior)
 		}
+	}
+}
+
+// restorePriorGeneration only replaces startup's partial generation after every
+// pool in the prior inventory passes a fresh survey.
+func (r *PortableRuntime) restorePriorGeneration(ctx context.Context, c *config.Config, registry *selectorRegistry, nodes []source.Candidate) {
+	batch, prepared, selectors, err := buildCandidateGeneration(ctx, c, nodes)
+	if err != nil {
+		return
+	}
+	genCtx, cancel := context.WithCancel(r.runtimeCtx)
+	published := false
+	defer func() {
+		if !published {
+			cancel()
+			for _, p := range prepared {
+				p.pool.CloseUDP()
+			}
+			_ = batch.Close()
+		}
+	}()
+	for _, p := range prepared {
+		if p.pool.SurveyWithUDPContext(ctx, genCtx, p.cfg, p.candidates) != nil || len(p.pool.Snapshot().Active) == 0 {
+			return
+		}
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	next := newCandidateFlowGeneration(batch.Close, prepared)
+	r.mu.Lock()
+	if r.closing || ctx.Err() != nil {
+		r.mu.Unlock()
+		return
+	}
+	registry.mu.Lock()
+	old := registry.generation
+	for name, selector := range selectors {
+		if old != nil && (registry.values[name] == nil || selector.InheritState(registry.values[name]) != nil) {
+			registry.mu.Unlock()
+			r.mu.Unlock()
+			return
+		}
+	}
+	deadline := time.Now().Add(r.drainTimeout)
+	if old != nil {
+		old.Seal()
+	}
+	if r.generationCancel != nil {
+		r.generationCancel()
+	}
+	registry.values, registry.generation = selectors, next
+	r.pools, r.batch, r.generationCancel = prepared, batch, cancel
+	registry.mu.Unlock()
+	r.mu.Unlock()
+	published = true
+	for _, p := range prepared {
+		p.recoveryDone = make(chan struct{})
+		r.recoveries.Add(1)
+		go func(p *runtimePool) {
+			defer r.recoveries.Done()
+			defer close(p.recoveryDone)
+			runPoolRecovery(genCtx, p, r.recoveryInterval)
+		}(p)
+	}
+	if old != nil {
+		r.retirements.Add(1)
+		go func() {
+			defer r.retirements.Done()
+			d, stop := context.WithDeadline(r.runtimeCtx, deadline)
+			defer stop()
+			_ = old.Retire(d)
+		}()
 	}
 }
 

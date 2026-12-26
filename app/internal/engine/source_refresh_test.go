@@ -525,10 +525,7 @@ func TestUnhealthyColdStartPreservesLastWorkingSnapshot(t *testing.T) {
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		snap, _ := rt.Snapshot("p")
-		if snap.Complete {
-			if len(snap.Active) != 0 {
-				t.Fatal("unhealthy source admitted")
-			}
+		if snap.Complete && len(snap.Active) == 1 && snap.Active[0].ID == seeded[0].ID {
 			break
 		}
 		if time.Now().After(deadline) {
