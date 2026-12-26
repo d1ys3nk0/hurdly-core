@@ -218,6 +218,16 @@ func TestConcurrentHTTPFlows(t *testing.T) {
 		}
 		exchange(t, tunConn, "a")
 		exchange(t, c2, "b")
+		// A synthetic probe connects directly to the loopback upstream, outside
+		// the fixture's TUN route, while captured client flows remain active.
+		probe := proxyConn(t, a, "probe")
+		exchange(t, probe, "a")
+		probe.Close()
+		select {
+		case unexpected := <-events:
+			t.Fatalf("probe was routed as a client flow: %+v", unexpected)
+		default:
+		}
 	}
 	// A SOCKS flow uses the same per-flow dispatcher while both HTTP streams live.
 	dialer, err := proxy.SOCKS5("tcp", fmt.Sprintf("127.0.0.1:%d", socksPort), &proxy.Auth{User: "bob", Password: "pw"}, &net.Dialer{Timeout: 3 * time.Second})

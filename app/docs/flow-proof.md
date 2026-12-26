@@ -6,7 +6,7 @@ The TCP fixture holds an authenticated HTTP CONNECT stream through one loopback 
 
 The separate Linux UDP fixture opens two authenticated SOCKS associations. Two direct outbounds bind to different loopback addresses; an echo fixture returns the sender address to distinguish the exits. It checks replies and affinity, a callback after control-channel close, and a callback after idle expiry. It does not test TUN UDP, UDP through upstream proxies, or a scheduler's accounting. Linux is required because the fixture uses addresses in 127/8 without adding host addresses.
 
-The isolated TUN fixture routes only `198.18.0.0/15` into the TUN interface. Its proxy endpoints and listeners remain on loopback, outside that route. Successful transfers demonstrate that these specific engine connections avoid recapture. No independent probe is implemented here, and this narrow fixture does not establish a general bypass mechanism for arbitrary engine or probe endpoints.
+The isolated TUN fixture routes only `198.18.0.0/15` into the TUN interface. Its proxy endpoints and listeners remain on loopback, outside that route. Successful transfers demonstrate that these specific engine connections avoid recapture. A synthetic direct probe also reaches a loopback upstream while TUN is active without appearing as an inbound client flow. This narrow fixture does not establish a general bypass mechanism for arbitrary engine or probe endpoints.
 
 ## Reproduce the isolated Linux checks
 
