@@ -13,8 +13,12 @@ import (
 
 // ReplaceLost removes confirmed lost active members and freshly checks reserves
 // before promotion. The caller must classify losses independently. Generation
-// binds that assessment to the snapshot from which it was made.
+// binds that assessment to the snapshot from which it was made. A nil return
+// confirms removal; reserve promotion is best effort and visible in Snapshot.
 func (p *Pool) ReplaceLost(ctx context.Context, c Config, bound []candidateroute.Candidate, generation uint64, lost []string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	p.mu.Lock()
 	if p.running || generation == 0 || p.snapshot.Generation != generation || !reflect.DeepEqual(p.profile, c.Profile) || p.minimum != c.Minimum || p.activeLimit != c.ActiveLimit || c.SurveyTimeout <= 0 || len(bound) != len(p.routes) {
 		p.mu.Unlock()
@@ -48,17 +52,22 @@ func (p *Pool) ReplaceLost(ctx context.Context, c Config, bound []candidateroute
 		return errors.New("no lost members")
 	}
 	previous := p.snapshot
-	p.running = true
-	p.mu.Unlock()
-	defer func() { p.mu.Lock(); p.running = false; p.mu.Unlock() }()
-	ctx, cancel := context.WithTimeout(ctx, c.SurveyTimeout)
-	defer cancel()
 	active := make([]Member, 0, len(previous.Active))
 	for _, m := range previous.Active {
 		if !removed[m.ID] {
 			active = append(active, m)
 		}
 	}
+	state := Degraded
+	if len(active) >= c.Minimum {
+		state = Ready
+	}
+	p.snapshot = Snapshot{Generation: generation + 1, State: state, Active: append([]Member(nil), active...), Reserve: append([]Member(nil), previous.Reserve...), Complete: previous.Complete}
+	p.running = true
+	p.mu.Unlock()
+	defer func() { p.mu.Lock(); p.running = false; p.mu.Unlock() }()
+	ctx, cancel := context.WithTimeout(ctx, c.SurveyTimeout)
+	defer cancel()
 	reserve := make([]Member, 0, len(previous.Reserve))
 	monitor := new(health.Monitor)
 	for _, m := range previous.Reserve {
@@ -68,7 +77,7 @@ func (p *Pool) ReplaceLost(ctx context.Context, c Config, bound []candidateroute
 		}
 		d, err := lookup[m.ID].Evaluate(ctx, c.Profile, monitor)
 		if err != nil {
-			return err
+			return nil // confirmed removal is already published
 		}
 		if d.Eligible {
 			durations := []time.Duration{}
@@ -92,23 +101,23 @@ func (p *Pool) ReplaceLost(ctx context.Context, c Config, bound []candidateroute
 		}
 		reserve = append(reserve, m)
 	}
-	if err := ctx.Err(); err != nil {
-		return err
+	if ctx.Err() != nil {
+		return nil
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for _, b := range bound {
 		if !b.Open() {
-			return errors.New("candidate batch closed")
+			return nil
 		}
 	}
-	if p.snapshot.Generation != generation {
-		return errors.New("stale pool transition")
+	if p.snapshot.Generation != generation+1 {
+		return nil
 	}
-	state := Degraded
+	state = Degraded
 	if len(active) >= c.Minimum {
 		state = Ready
 	}
-	p.snapshot = Snapshot{Generation: generation + 1, State: state, Active: active, Reserve: reserve, Complete: previous.Complete}
+	p.snapshot = Snapshot{Generation: generation + 2, State: state, Active: active, Reserve: reserve, Complete: previous.Complete}
 	return nil
 }
