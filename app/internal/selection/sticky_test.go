@@ -112,7 +112,7 @@ func TestStickyFailureExpiryAndConcurrency(t *testing.T) {
 	normal, _ := selection.New("sticky", p, candidates)
 	normal.ConfigureSticky("username", false, time.Hour, 2)
 	strict, _ := selection.New("sticky", p, candidates)
-	strict.ConfigureSticky("username", true, 100*time.Millisecond, 2)
+	strict.ConfigureSticky("username", true, 500*time.Millisecond, 2)
 	expiring, _ := selection.New("sticky", p, candidates)
 	expiring.ConfigureSticky("username", true, 100*time.Millisecond, 2)
 	flow := selection.Flow{Username: "alice"}
@@ -175,7 +175,7 @@ func TestStickyFailureExpiryAndConcurrency(t *testing.T) {
 	if _, e = get(normal, selection.Flow{Username: "carol"}); e == nil {
 		t.Fatal("capacity was not bounded")
 	}
-	time.Sleep(120 * time.Millisecond)
+	time.Sleep(550 * time.Millisecond)
 	if _, e = get(strict, selection.Flow{Username: "carol"}); e != nil {
 		t.Fatal("expired capacity not cleaned", e)
 	}
