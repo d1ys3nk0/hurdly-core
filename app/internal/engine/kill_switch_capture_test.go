@@ -21,6 +21,7 @@ import (
 
 	"github.com/d1ys3nk0/hurdly/app/internal/config"
 	"github.com/d1ys3nk0/hurdly/app/internal/engine"
+	"github.com/d1ys3nk0/hurdly/app/internal/routing"
 	"golang.org/x/net/proxy"
 )
 
@@ -208,7 +209,7 @@ func TestKillSwitchCapture(t *testing.T) {
 		var unhealthy atomic.Bool
 		unhealthy.Store(true)
 		arrived := make(chan string, 4)
-		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			c, b, e := w.(http.Hijacker).Hijack()
 			if e != nil {
 				return
@@ -234,9 +235,14 @@ func TestKillSwitchCapture(t *testing.T) {
 				return
 			}
 			arrived <- line
-		}))
+		})
+		upstream := httptest.NewServer(handler)
 		defer upstream.Close()
-		path := filepath.Join(t.TempDir(), "source")
+		dir := t.TempDir()
+		if e := os.Chmod(dir, 0700); e != nil {
+			t.Fatal(e)
+		}
+		path := filepath.Join(dir, "source")
 		if e := os.WriteFile(path, []byte(upstream.URL), 0600); e != nil {
 			t.Fatal(e)
 		}
@@ -253,7 +259,11 @@ func TestKillSwitchCapture(t *testing.T) {
 		addr := probe.Addr().String()
 		probe.Close()
 		cfg := &config.Config{Sources: []config.Source{{Name: "s", Path: path}}, HealthProfiles: []config.HealthProfile{{Name: "h", Rounds: 1, Successes: 1, Targets: []config.HealthTarget{{URL: "http://fixture.test/health", Bytes: 1}}}}, Pools: []config.Pool{{Name: "p", Sources: []string{"s"}, HealthProfile: "h"}}, Policies: []config.Policy{{Name: "p"}}, Listeners: []config.Listener{{Name: "socks", Type: "socks5", Listen: addr, Pool: "p", Policy: "p", AllowedSources: []string{"127.0.0.0/8"}}}}
-		rt, e := engine.StartPortableRuntime(context.Background(), cfg, engine.PortableOptions{})
+		router, e := routing.NewDispatcher(cfg, filepath.Join(dir, "rules"))
+		if e != nil {
+			t.Fatal(e)
+		}
+		rt, e := engine.StartPortableRuntime(context.Background(), cfg, engine.PortableOptions{Decider: router})
 		if e != nil {
 			t.Fatal(e)
 		}
@@ -347,6 +357,111 @@ func TestKillSwitchCapture(t *testing.T) {
 			t.Fatal("second recovery did not reach proxy")
 		}
 		checkNoDirect("second-recovery-marker")
+		next := *cfg
+		next.Policies = []config.Policy{{Name: "p", Rules: []config.Rule{{IP: "127.0.0.1", Action: "proxy"}}}}
+		if e = router.Reload(&next); e != nil {
+			t.Fatal(e)
+		}
+		if e = dial("reload-marker"); e != nil {
+			t.Fatal(e)
+		}
+		select {
+		case got := <-arrived:
+			if got != "reload-marker\n" {
+				t.Fatalf("upstream got %q", got)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("reload lost proxy")
+		}
+		checkNoDirect("reload-marker")
+		bad := next
+		bad.Policies = []config.Policy{{Name: "p", Rules: []config.Rule{{CIDR: "invalid", Action: "proxy"}}}}
+		if e = router.Reload(&bad); e == nil {
+			t.Fatal("invalid reload accepted")
+		}
+		if e = dial("invalid-reload-marker"); e != nil {
+			t.Fatal(e)
+		}
+		select {
+		case got := <-arrived:
+			if got != "invalid-reload-marker\n" {
+				t.Fatalf("upstream got %q", got)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("invalid reload lost proxy")
+		}
+		checkNoDirect("invalid-reload-marker")
+
+		if e = rt.Close(); e != nil {
+			t.Fatal(e)
+		}
+		t.Setenv("HURDLY_SOURCE_STATE_FILE", filepath.Join(dir, "state"))
+		manual := *cfg
+		manual.Pools = []config.Pool{{Name: "p", Sources: []string{"s"}, HealthProfile: "h", Strategy: "manual"}}
+		rt, e = engine.StartPortableRuntime(context.Background(), &manual, engine.PortableOptions{Decider: router})
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer rt.Close()
+		wait(1)
+		snap, e := rt.Snapshot("p")
+		if e != nil {
+			t.Fatal(e)
+		}
+		pin := snap.Active[0].ID
+		if e = rt.Pin(context.Background(), "p", pin); e != nil {
+			t.Fatal(e)
+		}
+		if e = dial("manual-pin-marker"); e != nil {
+			t.Fatal(e)
+		}
+		select {
+		case got := <-arrived:
+			if got != "manual-pin-marker\n" {
+				t.Fatalf("upstream got %q", got)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("manual pin did not reach proxy")
+		}
+		checkNoDirect("manual-pin-marker")
+		replacement := httptest.NewServer(handler)
+		defer replacement.Close()
+		if e = os.WriteFile(path, []byte(replacement.URL), 0600); e != nil {
+			t.Fatal(e)
+		}
+		if e = rt.RefreshSources(context.Background()); e != nil {
+			t.Fatal(e)
+		}
+		snap, e = rt.Snapshot("p")
+		if e != nil || len(snap.Active) != 1 || snap.Active[0].ID == pin || rt.ManualPin("p") != pin {
+			t.Fatalf("missing pin state: %+v %v", snap, e)
+		}
+		_ = dial("missing-pin-marker")
+		checkNoDirect("missing-pin-marker")
+		select {
+		case got := <-arrived:
+			t.Fatalf("missing pin reached upstream: %q", got)
+		default:
+		}
+		if e = os.WriteFile(path, []byte(upstream.URL), 0600); e != nil {
+			t.Fatal(e)
+		}
+		if e = rt.RefreshSources(context.Background()); e != nil {
+			t.Fatal(e)
+		}
+		if e = dial("pin-restored-marker"); e != nil {
+			t.Fatal(e)
+		}
+		select {
+		case got := <-arrived:
+			if got != "pin-restored-marker\n" {
+				t.Fatalf("upstream got %q", got)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("restored pin did not reach proxy")
+		}
+		checkNoDirect("pin-restored-marker")
+
 	})
 
 }
