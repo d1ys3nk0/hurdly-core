@@ -1,0 +1,186 @@
+// Package health measures candidate-bound routes and evaluates independent profiles.
+package health
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/sagernet/sing-box/adapter"
+	M "github.com/sagernet/sing/common/metadata"
+)
+
+// Route is bound to a single engine outbound for its lifetime. Recreate it when
+// the candidate or its configuration changes, so cached results cannot cross generations.
+type Route struct{ outbound adapter.Outbound }
+
+func NewRoute(out adapter.Outbound) (*Route, error) {
+	if out == nil {
+		return nil, errors.New("missing candidate outbound")
+	}
+	return &Route{out}, nil
+}
+
+type Probe struct {
+	URL    string
+	Status int
+	Bytes  int64
+	// Range is a complete HTTP Range header. ContentRange must match exactly when set.
+	Range, ContentRange string
+	Timeout             time.Duration
+}
+type Target struct {
+	Probe    Probe
+	Required bool
+}
+type Profile struct {
+	Name              string
+	Rounds, Successes int
+	Targets           []Target
+}
+type Measurement struct {
+	OK       bool
+	Duration time.Duration
+	At       time.Time
+	Err      error
+}
+type Decision struct {
+	Eligible bool
+	Results  [][]Measurement
+}
+type cacheKey struct {
+	route *Route
+	probe Probe
+	round int
+}
+type Monitor struct {
+	mu    sync.Mutex
+	cache map[cacheKey]Measurement
+}
+
+// Evaluate shares equivalent fresh measurements by candidate, probe and round.
+// A failed transfer alone is not proof of node failure: callers must compare an
+// independent provider/reference measurement before assigning that cause.
+func (m *Monitor) Evaluate(ctx context.Context, route *Route, p Profile, freshness time.Duration) (Decision, error) {
+	if route == nil || route.outbound == nil || p.Name == "" || p.Rounds < 1 || p.Successes < 1 || p.Successes > p.Rounds || len(p.Targets) == 0 || freshness < 0 {
+		return Decision{}, errors.New("invalid profile or route")
+	}
+	for _, t := range p.Targets {
+		if err := validate(t.Probe); err != nil {
+			return Decision{}, err
+		}
+	}
+	d := Decision{Eligible: true, Results: make([][]Measurement, len(p.Targets))}
+	for i, t := range p.Targets {
+		successes := 0
+		for round := 0; round < p.Rounds; round++ {
+			if err := ctx.Err(); err != nil {
+				return Decision{}, err
+			}
+			key := cacheKey{route, t.Probe, round}
+			m.mu.Lock()
+			v, ok := m.cache[key]
+			m.mu.Unlock()
+			if !ok || freshness == 0 || time.Since(v.At) >= freshness || time.Since(v.At) < 0 {
+				v = measure(ctx, route, t.Probe)
+				if ctx.Err() != nil {
+					return Decision{}, ctx.Err()
+				}
+				m.mu.Lock()
+				if m.cache == nil {
+					m.cache = make(map[cacheKey]Measurement)
+				}
+				m.cache[key] = v
+				m.mu.Unlock()
+			}
+			d.Results[i] = append(d.Results[i], v)
+			if v.OK {
+				successes++
+			}
+		}
+		if t.Required && successes < p.Successes {
+			d.Eligible = false
+		}
+	}
+	return d, nil
+}
+func validate(p Probe) error {
+	u, e := url.Parse(p.URL)
+	if e != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.Fragment != "" || p.Status < 100 || p.Status > 599 || p.Bytes < 0 || p.Bytes == math.MaxInt64 || p.Timeout <= 0 || (p.Range == "") != (p.ContentRange == "") {
+		return errors.New("invalid probe")
+	}
+	return nil
+}
+func measure(ctx context.Context, r *Route, p Probe) Measurement {
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(ctx, p.Timeout)
+	defer cancel()
+	transport := &http.Transport{DisableCompression: true, Proxy: nil, DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+		return r.outbound.DialContext(ctx, network, M.ParseSocksaddr(address))
+	}}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.URL, nil)
+	if err == nil {
+		req.Header.Set("Accept-Encoding", "identity")
+		if p.Range != "" {
+			req.Header.Set("Range", p.Range)
+		}
+		var resp *http.Response
+		resp, err = client.Do(req)
+		if err == nil {
+			defer resp.Body.Close()
+			if resp.StatusCode != p.Status || (resp.Header.Get("Content-Encoding") != "" && !strings.EqualFold(resp.Header.Get("Content-Encoding"), "identity")) || (p.Range != "" && resp.Header.Get("Content-Range") != p.ContentRange) {
+				err = errors.New("unexpected response")
+			} else {
+				var n int64
+				n, err = io.Copy(io.Discard, io.LimitReader(resp.Body, p.Bytes+1))
+				if err == nil && n != p.Bytes {
+					err = fmt.Errorf("unexpected body length: %s", strconv.FormatInt(n, 10))
+				}
+			}
+		}
+	}
+	return Measurement{OK: err == nil, Duration: time.Since(start), At: time.Now(), Err: err}
+}
+
+// UDP performs an independent request/reply through the same candidate.
+func (r *Route) UDP(ctx context.Context, address string, request, expected []byte, timeout time.Duration) error {
+	if r == nil || r.outbound == nil || timeout <= 0 || len(request) == 0 || len(expected) == 0 {
+		return errors.New("invalid UDP probe")
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	c, err := r.outbound.DialContext(ctx, "udp", M.ParseSocksaddr(address))
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	deadline, _ := ctx.Deadline()
+	if err = c.SetDeadline(deadline); err != nil {
+		return err
+	}
+	stop := context.AfterFunc(ctx, func() { _ = c.Close() })
+	defer stop()
+	if _, err = c.Write(request); err != nil {
+		return err
+	}
+	b := make([]byte, len(expected)+1)
+	n, err := c.Read(b)
+	if err != nil {
+		return err
+	}
+	if string(b[:n]) != string(expected) {
+		return errors.New("unexpected UDP reply")
+	}
+	return nil
+}
