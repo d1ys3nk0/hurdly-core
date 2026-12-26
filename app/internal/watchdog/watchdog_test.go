@@ -1,9 +1,11 @@
 package watchdog_test
 
 import (
+	"bytes"
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -61,5 +63,29 @@ func TestProbeFailureClassification(t *testing.T) {
 	_, state := watchdog.ReadStatus(filepath.Join(t.TempDir(), "missing"), time.Now(), time.Minute)
 	if state != watchdog.Absent {
 		t.Fatal(state)
+	}
+}
+
+func TestReadStatusRejectsUnsafeFiles(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "status")
+	valid := []byte(`{"completed_at":"2026-01-01T00:00:00Z","result":"success"}`)
+	for _, tc := range []struct {
+		name string
+		data []byte
+		mode os.FileMode
+	}{{"public", valid, 0644}, {"oversize", append(append([]byte{}, valid...), bytes.Repeat([]byte(" "), 4096)...), 0600}, {"trailing", append(append([]byte{}, valid...), []byte(` {}`)...), 0600}} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(path, tc.data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(path, tc.mode); err != nil {
+				t.Fatal(err)
+			}
+			_, state := watchdog.ReadStatus(path, time.Now(), time.Hour)
+			if state != watchdog.Absent {
+				t.Fatalf("got %s", state)
+			}
+		})
 	}
 }

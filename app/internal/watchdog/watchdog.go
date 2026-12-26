@@ -136,12 +136,24 @@ func WriteStatus(path string, s Snapshot) error {
 }
 func ReadStatus(path string, now time.Time, maxAge time.Duration) (Snapshot, State) {
 	var s Snapshot
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || info.Size() > 4096 {
+		return s, Absent
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return s, Absent
 	}
 	defer f.Close()
-	if err = json.NewDecoder(io.LimitReader(f, 4096)).Decode(&s); err != nil || s.CompletedAt.IsZero() || maxAge <= 0 || (s.Result != Success && s.Result != Timeout && s.Result != Rejected && s.Result != Failed) {
+	opened, err := f.Stat()
+	if err != nil || !opened.Mode().IsRegular() || opened.Mode().Perm()&0077 != 0 || !os.SameFile(info, opened) {
+		return s, Absent
+	}
+	data, err := io.ReadAll(io.LimitReader(f, 4097))
+	if err != nil || len(data) > 4096 {
+		return s, Absent
+	}
+	if err = json.Unmarshal(data, &s); err != nil || s.CompletedAt.IsZero() || maxAge <= 0 || (s.Result != Success && s.Result != Timeout && s.Result != Rejected && s.Result != Failed) {
 		return Snapshot{}, Absent
 	}
 	age := now.Sub(s.CompletedAt)
