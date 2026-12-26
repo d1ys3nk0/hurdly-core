@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -15,10 +16,15 @@ import (
 // udpProxyFixture is a loopback-only SOCKS5 upstream with one permitted origin.
 // The TCP origin serves health requests; UDP echoes packets at the same address.
 type udpProxyFixture struct {
-	SOCKSAddress string
-	EchoAddress  string
-	Associations atomic.Int64
-	Relayed      atomic.Int64
+	SOCKSAddress   string
+	EchoAddress    string
+	Associations   atomic.Int64
+	Relayed        atomic.Int64
+	controlTimeout atomic.Int64
+	mu             sync.Mutex
+	stopped        bool
+	listener       net.Listener
+	active         map[net.Conn]struct{}
 }
 
 func startUDPProxyFixture(t *testing.T) *udpProxyFixture {
@@ -38,7 +44,7 @@ func startUDPProxyFixture(t *testing.T) *udpProxyFixture {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = proxy.Close() })
-	f := &udpProxyFixture{SOCKSAddress: proxy.Addr().String(), EchoAddress: origin.Addr().String()}
+	f := &udpProxyFixture{SOCKSAddress: proxy.Addr().String(), EchoAddress: origin.Addr().String(), listener: proxy, active: make(map[net.Conn]struct{})}
 	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok")) })}
 	go func() { _ = server.Serve(origin) }()
 	t.Cleanup(func() { _ = server.Close() })
@@ -58,16 +64,46 @@ func startUDPProxyFixture(t *testing.T) *udpProxyFixture {
 			if err != nil {
 				return
 			}
-			go f.serve(c)
+			go f.serveTracked(c)
 		}
 	}()
 	return f
 }
 
+func (f *udpProxyFixture) stop() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.stopped {
+		return
+	}
+	f.stopped = true
+	_ = f.listener.Close()
+	for c := range f.active {
+		_ = c.Close()
+	}
+}
+
+func (f *udpProxyFixture) serveTracked(c net.Conn) {
+	f.mu.Lock()
+	if f.stopped {
+		f.mu.Unlock()
+		_ = c.Close()
+		return
+	}
+	f.active[c] = struct{}{}
+	f.mu.Unlock()
+	defer func() { f.mu.Lock(); delete(f.active, c); f.mu.Unlock() }()
+	f.serve(c)
+}
+
 func (f *udpProxyFixture) serve(c net.Conn) {
 	defer c.Close()
 	// Close idle connections so failed tests cannot retain goroutines indefinitely.
-	_ = c.SetDeadline(time.Now().Add(30 * time.Second))
+	timeout := time.Duration(f.controlTimeout.Load())
+	if timeout == 0 {
+		timeout = 30 * time.Second
+	}
+	_ = c.SetDeadline(time.Now().Add(timeout))
 	var greeting [2]byte
 	if _, err := io.ReadFull(c, greeting[:]); err != nil || greeting[0] != 5 {
 		return
@@ -290,15 +326,45 @@ func startAdditionalUDPProxy(t *testing.T, origin string) *udpProxyFixture {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = proxy.Close() })
-	f := &udpProxyFixture{SOCKSAddress: proxy.Addr().String(), EchoAddress: origin}
+	f := &udpProxyFixture{SOCKSAddress: proxy.Addr().String(), EchoAddress: origin, listener: proxy, active: make(map[net.Conn]struct{})}
 	go func() {
 		for {
 			c, e := proxy.Accept()
 			if e != nil {
 				return
 			}
-			go f.serve(c)
+			go f.serveTracked(c)
 		}
 	}()
 	return f
+}
+
+func TestUDPProxyFixtureStopClosesAssociation(t *testing.T) {
+	f := startUDPProxyFixture(t)
+	f.controlTimeout.Store(int64(90 * time.Second))
+	c, err := net.DialTimeout("tcp4", f.SOCKSAddress, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(time.Second))
+	if _, err = c.Write([]byte{5, 1, 0}); err != nil {
+		t.Fatal(err)
+	}
+	var greeting [2]byte
+	if _, err = io.ReadFull(c, greeting[:]); err != nil || greeting != [2]byte{5, 0} {
+		t.Fatalf("greeting: %v %v", greeting, err)
+	}
+	if _, err = c.Write([]byte{5, 3, 0, 1, 0, 0, 0, 0, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	var response [10]byte
+	if _, err = io.ReadFull(c, response[:]); err != nil || response[1] != 0 {
+		t.Fatalf("associate: %v %v", response, err)
+	}
+	f.stop()
+	f.stop()
+	if _, err = c.Read(response[:]); err == nil {
+		t.Fatal("control survived stop")
+	}
 }
