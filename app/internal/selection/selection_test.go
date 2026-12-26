@@ -108,6 +108,19 @@ func TestQualifiedRotationAndManualPin(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	otherPool := new(pool.Pool)
+	if err := otherPool.Survey(ctx, cfg, candidates); err != nil {
+		t.Fatal(err)
+	}
+	other, err := selection.New("least-connections", otherPool, candidates)
+	if err != nil {
+		t.Fatal(err)
+	}
+	isolated, releaseIsolated, err := other.Acquire()
+	if err != nil || isolated.ID() != firstLease.ID() {
+		t.Fatal("load leaked between pools sharing candidates")
+	}
+	releaseIsolated()
 	secondLease, releaseSecond, err := least.Acquire()
 	if err != nil || firstLease.ID() == secondLease.ID() {
 		t.Fatal("occupied exit was not avoided")
