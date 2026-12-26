@@ -168,7 +168,7 @@ func TestRefreshSourcesReplacesOnlyQualifiedMembership(t *testing.T) {
 	}
 	addr := listener.Addr().String()
 	listener.Close()
-	cfg := &config.Config{Sources: []config.Source{{Name: "s", Path: path}}, HealthProfiles: []config.HealthProfile{{Name: "h", Rounds: 1, Successes: 1, Targets: []config.HealthTarget{{URL: "http://example.test/", Bytes: 1}}}}, Pools: []config.Pool{{Name: "p", Sources: []string{"s"}, HealthProfile: "h"}}, Policies: []config.Policy{{Name: "r"}}, Listeners: []config.Listener{{Name: "l", Type: "http", Listen: addr, Pool: "p", Policy: "r", AllowedSources: []string{"127.0.0.0/8"}}}}
+	cfg := &config.Config{Sources: []config.Source{{Name: "s", Path: path}}, HealthProfiles: []config.HealthProfile{{Name: "h", Rounds: 1, Successes: 1, Targets: []config.HealthTarget{{URL: "http://example.test/", Bytes: 1}}}}, Pools: []config.Pool{{Name: "p", Sources: []string{"s"}, HealthProfile: "h", Strategy: "manual"}}, Policies: []config.Policy{{Name: "r"}}, Listeners: []config.Listener{{Name: "l", Type: "http", Listen: addr, Pool: "p", Policy: "r", AllowedSources: []string{"127.0.0.0/8"}}}}
 	rt, err := StartPortableRuntime(context.Background(), cfg, PortableOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -190,6 +190,9 @@ func TestRefreshSourcesReplacesOnlyQualifiedMembership(t *testing.T) {
 		t.Fatal(err)
 	}
 	previous, _ := rt.Snapshot("p")
+	if err := rt.Pin(context.Background(), "p", previous.Active[0].ID); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(path, []byte("not a supported source"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -219,6 +222,15 @@ func TestRefreshSourcesReplacesOnlyQualifiedMembership(t *testing.T) {
 	snap, _ := rt.Snapshot("p")
 	if len(snap.Active) != 1 || snap.Active[0].ID != nodes[0].ID {
 		t.Fatalf("new membership not active: %+v", snap)
+	}
+	if rt.ManualPin("p") != previous.Active[0].ID {
+		t.Fatal("removed pin was not retained")
+	}
+	rt.registry.mu.RLock()
+	_, err = rt.registry.values["p"].Select()
+	rt.registry.mu.RUnlock()
+	if err == nil {
+		t.Fatal("removed pin redirected to replacement")
 	}
 }
 
