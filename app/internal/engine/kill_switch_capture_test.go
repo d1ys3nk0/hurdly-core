@@ -584,6 +584,174 @@ func TestKillSwitchCapture(t *testing.T) {
 		send("udp-proxy-after-reload", true)
 	})
 
+	t.Run("strict-affinity-expiry-ipv4-tcp", func(t *testing.T) {
+		received := make(chan string, 8)
+		handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			c, b, e := w.(http.Hijacker).Hijack()
+			if e != nil {
+				return
+			}
+			defer c.Close()
+			_, _ = fmt.Fprint(c, "HTTP/1.1 200 Connection Established\r\n\r\n")
+			line, e := b.ReadString('\n')
+			if e != nil {
+				return
+			}
+			if strings.HasPrefix(line, "GET ") {
+				for {
+					h, e := b.ReadString('\n')
+					if e != nil || h == "\r\n" {
+						break
+					}
+				}
+				_, _ = fmt.Fprint(c, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx")
+				return
+			}
+			received <- line
+		})
+		first, second := httptest.NewServer(handler), httptest.NewServer(handler)
+		defer first.Close()
+		defer second.Close()
+		dir := t.TempDir()
+		if e := os.Chmod(dir, 0700); e != nil {
+			t.Fatal(e)
+		}
+		t.Setenv("HURDLY_SOURCE_STATE_FILE", filepath.Join(dir, "state"))
+		path := filepath.Join(dir, "source")
+		if e := os.WriteFile(path, []byte(first.URL), 0600); e != nil {
+			t.Fatal(e)
+		}
+		dest, e := net.Listen("tcp4", "127.0.0.1:0")
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer dest.Close()
+		port := dest.Addr().(*net.TCPAddr).Port
+		l, e := net.Listen("tcp4", "127.0.0.1:0")
+		if e != nil {
+			t.Fatal(e)
+		}
+		addr := l.Addr().String()
+		l.Close()
+		cfg := &config.Config{Sources: []config.Source{{Name: "s", Path: path}}, HealthProfiles: []config.HealthProfile{{Name: "h", Rounds: 1, Successes: 1, Targets: []config.HealthTarget{{URL: "http://fixture.test/health", Bytes: 1}}}}, Pools: []config.Pool{{Name: "p", Sources: []string{"s"}, HealthProfile: "h", Strategy: "sticky", StickyStrict: true, StickyTTLSeconds: 5}}, Policies: []config.Policy{{Name: "p"}}, Listeners: []config.Listener{{Name: "l", Type: "socks5", Listen: addr, Pool: "p", Policy: "p", AllowedSources: []string{"127.0.0.0/8"}}}}
+		selected := make(chan string, 8)
+		rt, e := engine.StartPortableRuntime(context.Background(), cfg, engine.PortableOptions{OnSelected: func(_ routing.Decision, id string) { selected <- id }})
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer rt.Close()
+		until := time.Now().Add(5 * time.Second)
+		for {
+			s, e := rt.Snapshot("p")
+			if e == nil && s.Complete && len(s.Active) == 1 {
+				break
+			}
+			if time.Now().After(until) {
+				t.Fatalf("initial qualification: %+v %v", s, e)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		send := func(marker string) error {
+			d, e := proxy.SOCKS5("tcp", addr, nil, &net.Dialer{Timeout: time.Second})
+			if e != nil {
+				return e
+			}
+			c, e := d.Dial("tcp", dest.Addr().String())
+			if e != nil {
+				return e
+			}
+			defer c.Close()
+			_, e = io.WriteString(c, marker+"\n")
+			return e
+		}
+		noDirect := func(marker string) {
+			t.Helper()
+			timer := time.NewTimer(500 * time.Millisecond)
+			defer timer.Stop()
+			for {
+				select {
+				case p := <-packets:
+					if captureDestination(p, "ipv4", "tcp", port, []byte(marker)) {
+						t.Fatalf("direct payload observed: %s", marker)
+					}
+				case <-timer.C:
+					if dropped.Load() != 0 {
+						t.Fatal("capture queue overflow")
+					}
+					return
+				}
+			}
+		}
+		assignedAt := time.Now()
+		if e = send("sticky-first"); e != nil {
+			t.Fatal(e)
+		}
+		var firstID string
+		select {
+		case firstID = <-selected:
+		case <-time.After(time.Second):
+			t.Fatal("first selection missing")
+		}
+		select {
+		case got := <-received:
+			if got != "sticky-first\n" {
+				t.Fatalf("upstream got %q", got)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("first proxy marker missing")
+		}
+		noDirect("sticky-first")
+		if e = os.WriteFile(path, []byte(second.URL), 0600); e != nil {
+			t.Fatal(e)
+		}
+		if e = rt.RefreshSources(context.Background()); e != nil {
+			t.Fatal(e)
+		}
+		snap, e := rt.Snapshot("p")
+		if e != nil || len(snap.Active) != 1 || snap.Active[0].ID == firstID {
+			t.Fatalf("replacement not qualified: %+v %v", snap, e)
+		}
+		secondID := snap.Active[0].ID
+		if time.Since(assignedAt) > 3*time.Second {
+			t.Fatal("fixture did not reach blocked check within TTL margin")
+		}
+		_ = send("sticky-before-expiry")
+		noDirect("sticky-before-expiry")
+		select {
+		case id := <-selected:
+			t.Fatalf("strict assignment selected %s before expiry", id)
+		default:
+		}
+		select {
+		case got := <-received:
+			t.Fatalf("strict assignment reached upstream before expiry: %q", got)
+		default:
+		}
+		if delay := time.Until(assignedAt.Add(6 * time.Second)); delay > 0 {
+			time.Sleep(delay)
+		}
+		if e = send("sticky-after-expiry"); e != nil {
+			t.Fatal(e)
+		}
+		select {
+		case id := <-selected:
+			if id != secondID {
+				t.Fatalf("selected %s, expected replacement %s", id, secondID)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("replacement selection missing")
+		}
+		select {
+		case got := <-received:
+			if got != "sticky-after-expiry\n" {
+				t.Fatalf("upstream got %q", got)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("replacement marker missing")
+		}
+		noDirect("sticky-after-expiry")
+	})
+
 }
 
 // Ethernet header followed by an unfragmented IPv4 or IPv6 TCP/UDP packet.
