@@ -1,0 +1,233 @@
+//go:build linux
+
+package engine_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/d1ys3nk0/hurdly/app/internal/config"
+	"github.com/d1ys3nk0/hurdly/app/internal/engine"
+	"golang.org/x/net/proxy"
+)
+
+// Run only in the network-none container documented in kill-switch-verification.md.
+func TestKillSwitchCapture(t *testing.T) {
+	if os.Getenv("HURDLY_CAPTURE_ISOLATED") != "1" {
+		t.Skip("isolated capture container only")
+	}
+	if _, err := os.Stat("/.dockerenv"); err != nil {
+		t.Fatal("container required")
+	}
+	interfaces, err := net.Interfaces()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(interfaces) != 1 || interfaces[0].Name != "lo" {
+		t.Fatalf("network not isolated: %+v", interfaces)
+	}
+	fd, err := syscall.Socket(syscall.AF_PACKET, syscall.SOCK_RAW, 0x0300)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.Close(fd)
+	if err := syscall.Bind(fd, &syscall.SockaddrLinklayer{Protocol: 0x0300, Ifindex: interfaces[0].Index}); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.SetsockoptTimeval(fd, syscall.SOL_SOCKET, syscall.SO_RCVTIMEO, &syscall.Timeval{Usec: 100000}); err != nil {
+		t.Fatal(err)
+	}
+	packets := make(chan []byte, 4096)
+	var dropped atomic.Uint64
+	done := make(chan struct{})
+	go func() {
+		b := make([]byte, 65536)
+		for {
+			n, _, e := syscall.Recvfrom(fd, b, 0)
+			if e != nil {
+				select {
+				case <-done:
+					return
+				default:
+					continue
+				}
+			}
+			p := append([]byte(nil), b[:n]...)
+			select {
+			case packets <- p:
+			default:
+				dropped.Add(1)
+			}
+		}
+	}()
+	defer close(done)
+	for _, family := range []struct{ name, ip string }{{"ipv4", "127.0.0.1"}, {"ipv6", "::1"}} {
+		for _, transport := range []string{"tcp", "udp"} {
+			for _, action := range []string{"direct", "block", "proxy"} {
+				t.Run(family.name+"/"+transport+"/"+action, func(t *testing.T) {
+					network := transport + "4"
+					if family.name == "ipv6" {
+						network = transport + "6"
+					}
+					var port int
+					if transport == "tcp" {
+						l, e := net.Listen(network, net.JoinHostPort(family.ip, "0"))
+						if e != nil {
+							t.Fatal(e)
+						}
+						defer l.Close()
+						port = l.Addr().(*net.TCPAddr).Port
+						go func() {
+							for {
+								c, e := l.Accept()
+								if e != nil {
+									return
+								}
+								go func() { defer c.Close(); _, _ = io.Copy(io.Discard, c) }()
+							}
+						}()
+					} else {
+						l, e := net.ListenPacket(network, net.JoinHostPort(family.ip, "0"))
+						if e != nil {
+							t.Fatal(e)
+						}
+						defer l.Close()
+						port = l.LocalAddr().(*net.UDPAddr).Port
+						go func() {
+							b := make([]byte, 1024)
+							for {
+								if _, _, e := l.ReadFrom(b); e != nil {
+									return
+								}
+							}
+						}()
+					}
+					probe, e := net.Listen("tcp4", "127.0.0.1:0")
+					if e != nil {
+						t.Fatal(e)
+					}
+					addr := probe.Addr().String()
+					probe.Close()
+					cfg := &config.Config{Policies: []config.Policy{{Name: "p", DefaultAction: action}}, Listeners: []config.Listener{{Name: "s", Type: "socks5", Listen: addr, Pool: "missing", Policy: "p", UDP: true, AllowedSources: []string{"127.0.0.0/8"}}}}
+					box, e := engine.StartPortable(context.Background(), cfg, nil)
+					if e != nil {
+						t.Fatal(e)
+					}
+					defer box.Close()
+					marker := []byte(fmt.Sprintf("hurdly-capture-%s-%s-%s", family.name, transport, action))
+					target := net.JoinHostPort(family.ip, fmt.Sprint(port))
+					if transport == "tcp" {
+						d, e := proxy.SOCKS5("tcp", addr, nil, &net.Dialer{Timeout: time.Second})
+						if e != nil {
+							t.Fatal(e)
+						}
+						c, e := d.Dial("tcp", target)
+						if e == nil {
+							_, _ = c.Write(marker)
+							c.Close()
+						} else if action == "direct" {
+							t.Fatalf("direct dial: %v", e)
+						}
+					} else {
+						c, e := net.DialTimeout("tcp", addr, time.Second)
+						if e != nil {
+							t.Fatal(e)
+						}
+						defer c.Close()
+						_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+						_, _ = c.Write([]byte{5, 1, 0})
+						reply := make([]byte, 2)
+						if _, e = io.ReadFull(c, reply); e != nil || reply[1] != 0 {
+							t.Fatalf("auth %v %v", reply, e)
+						}
+						_, _ = c.Write([]byte{5, 3, 0, 1, 0, 0, 0, 0, 0, 0})
+						response := make([]byte, 10)
+						if _, e = io.ReadFull(c, response); e != nil || response[1] != 0 {
+							t.Fatalf("associate %v %v", response, e)
+						}
+						relay := &net.UDPAddr{IP: net.IP(response[4:8]), Port: int(binary.BigEndian.Uint16(response[8:10]))}
+						u, e := net.DialUDP("udp4", nil, relay)
+						if e != nil {
+							t.Fatal(e)
+						}
+						defer u.Close()
+						ip := net.ParseIP(family.ip)
+						pkt := []byte{0, 0, 0}
+						if family.name == "ipv4" {
+							pkt = append(pkt, 1)
+							pkt = append(pkt, ip.To4()...)
+						} else {
+							pkt = append(pkt, 4)
+							pkt = append(pkt, ip.To16()...)
+						}
+						pkt = append(pkt, byte(port>>8), byte(port))
+						pkt = append(pkt, marker...)
+						if _, e = u.Write(pkt); e != nil {
+							t.Fatal(e)
+						}
+					}
+					deadline := time.After(500 * time.Millisecond)
+					found := false
+				loop:
+					for {
+						select {
+						case p := <-packets:
+							if captureDestination(p, family.name, transport, port, marker) {
+								found = true
+								break loop
+							}
+						case <-deadline:
+							break loop
+						}
+					}
+					if dropped.Load() != 0 {
+						t.Fatal("capture queue overflow")
+					}
+					if found != (action == "direct") {
+						t.Fatalf("captured destination payload=%v for %s", found, action)
+					}
+					t.Logf("destination payload captured: %v", found)
+				})
+			}
+		}
+	}
+}
+
+// Ethernet header followed by an unfragmented IPv4 or IPv6 TCP/UDP packet.
+func captureDestination(p []byte, family, transport string, port int, marker []byte) bool {
+	if len(p) < 54 {
+		return false
+	}
+	off := 14
+	var proto byte
+	if family == "ipv4" {
+		if p[off]>>4 != 4 {
+			return false
+		}
+		proto = p[off+9]
+		off += int(p[off]&15) * 4
+	} else {
+		if p[off]>>4 != 6 || len(p) < off+40 {
+			return false
+		}
+		proto = p[off+6]
+		off += 40
+	}
+	want := byte(6)
+	if transport == "udp" {
+		want = 17
+	}
+	if proto != want || len(p) < off+4 || int(binary.BigEndian.Uint16(p[off+2:off+4])) != port {
+		return false
+	}
+	return bytes.Contains(p[off+4:], marker)
+}
