@@ -137,6 +137,12 @@ func readFixtureSOCKSAddress(r io.Reader, atyp byte) (string, error) {
 			return "", err
 		}
 		host = net.IP(ip[:]).String()
+	case 4:
+		var ip [16]byte
+		if _, err := io.ReadFull(r, ip[:]); err != nil {
+			return "", err
+		}
+		host = net.IP(ip[:]).String()
 	case 3:
 		var size [1]byte
 		if _, err := io.ReadFull(r, size[:]); err != nil {
@@ -244,7 +250,7 @@ func TestUDPProxyFixture(t *testing.T) {
 	if _, err = io.ReadFull(c, auth[:]); err != nil || auth != [2]byte{5, 0} {
 		t.Fatalf("greeting: %v %v", auth, err)
 	}
-	if _, err = c.Write([]byte{5, 3, 0, 1, 0, 0, 0, 0, 0, 0}); err != nil {
+	if _, err = c.Write([]byte{5, 3, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}); err != nil {
 		t.Fatal(err)
 	}
 	var reply [10]byte
