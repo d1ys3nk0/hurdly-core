@@ -13,3 +13,5 @@ The input must be one JSON object no larger than 1 MiB, with no unknown or dupli
 These fields express validation intent only. Authentication, UDP forwarding, affinity, fallback and kill-switch enforcement are future runtime work. Do not rely on this check for traffic protection.
 
 A health profile may include `targets`, each with an HTTP(S) `url`, expected body `bytes`, optional `status` (default 200), `timeout_ms` (default 5000, maximum 600000), and `required` (default true). For a range request, specify both `range` and the exact expected `content_range`. Required targets each need the profile's number of successful rounds; optional targets are measured without affecting eligibility. Profiles without targets remain valid for compatibility but cannot yet be evaluated. The runtime does not schedule these profiles yet.
+
+Health profiles support at most 100 rounds and 100 targets. Measurement reuse retains at most 1024 entries per monitor; a zero freshness setting disables storage and reuse. Candidate and reference comparisons require the caller to supply equivalent, fresh independent measurements; provider-wide arbitration is handled by recovery policy.

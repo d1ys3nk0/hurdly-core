@@ -314,3 +314,176 @@ func TestFailureEvidence(t *testing.T) {
 		t.Fatalf("successful candidate: %s", got)
 	}
 }
+
+// A controlled SOCKS relay observes the datagram itself, independent of its
+// TCP control handshake.
+func TestUDPDatagramTraversesRelay(t *testing.T) {
+	provider, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer provider.Close()
+	go func() {
+		b := make([]byte, 128)
+		n, a, e := provider.ReadFrom(b)
+		if e == nil && string(b[:n]) == "ping" {
+			_, _ = provider.WriteTo([]byte("pong"), a)
+		}
+	}()
+	tcp, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tcp.Close()
+	relay, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer relay.Close()
+	seen := make(chan bool, 1)
+	go func() {
+		c, e := tcp.Accept()
+		if e != nil {
+			return
+		}
+		defer c.Close()
+		b := make([]byte, 512)
+		if _, e = io.ReadFull(c, b[:2]); e != nil {
+			return
+		}
+		if _, e = io.ReadFull(c, b[:int(b[1])]); e != nil {
+			return
+		}
+		_, _ = c.Write([]byte{5, 0})
+		if _, e = io.ReadFull(c, b[:4]); e != nil {
+			return
+		}
+		atyp := b[3]
+		size := 6
+		if atyp == 3 {
+			if _, e = io.ReadFull(c, b[:1]); e != nil {
+				return
+			}
+			size = int(b[0]) + 2
+		} else if atyp == 4 {
+			size = 18
+		} else if atyp != 1 {
+			return
+		}
+		if _, e = io.ReadFull(c, b[:size]); e != nil {
+			return
+		}
+		a := relay.LocalAddr().(*net.UDPAddr)
+		_, _ = c.Write([]byte{5, 0, 0, 1, 127, 0, 0, 1, byte(a.Port >> 8), byte(a.Port)})
+		_, _ = c.Read(b)
+	}()
+	go func() {
+		b := make([]byte, 512)
+		n, client, e := relay.ReadFrom(b)
+		if e != nil {
+			return
+		}
+		seen <- n >= 10 && string(b[10:n]) == "ping"
+		if n < 10 {
+			return
+		}
+		upstream, e := net.Dial("udp", provider.LocalAddr().String())
+		if e != nil {
+			return
+		}
+		defer upstream.Close()
+		_, _ = upstream.Write(b[10:n])
+		_ = upstream.SetDeadline(time.Now().Add(time.Second))
+		nr, e := upstream.Read(b[10:])
+		if e == nil {
+			_, _ = relay.WriteTo(b[:10+nr], client)
+		}
+	}()
+	host, portText, _ := net.SplitHostPort(tcp.Addr().String())
+	port, _ := strconv.Atoi(portText)
+	cfg := fmt.Sprintf(`{"log":{"disabled":true},"outbounds":[{"type":"socks","tag":"candidate","server":%q,"server_port":%d}]}`, host, port)
+	box, err := engine.Start(context.Background(), []byte(cfg))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer box.Close()
+	out, _ := box.Outbound().Outbound("candidate")
+	route, _ := NewRoute(out)
+	if err = route.UDP(context.Background(), provider.LocalAddr().String(), []byte("ping"), []byte("pong"), time.Second); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case ok := <-seen:
+		if !ok {
+			t.Fatal("wrong relay datagram")
+		}
+	default:
+		t.Fatal("relay saw no datagram")
+	}
+}
+
+func TestCacheBoundsAndDisabled(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("ok")) }))
+	defer server.Close()
+	box, err := engine.Start(context.Background(), []byte(`{"log":{"disabled":true},"outbounds":[{"type":"direct","tag":"candidate"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer box.Close()
+	out, _ := box.Outbound().Outbound("candidate")
+	route, _ := NewRoute(out)
+	m := new(Monitor)
+	p := Profile{Name: "cache", Rounds: 1, Successes: 1, Targets: []Target{{Required: true, Probe: Probe{URL: server.URL, Status: 200, Bytes: 2, Timeout: time.Second}}}}
+	if _, err = m.Evaluate(context.Background(), route, p, 0); err != nil || len(m.cache) != 0 {
+		t.Fatalf("disabled cache: %v size %d", err, len(m.cache))
+	}
+	for i := 0; i < 1030; i++ {
+		p.Targets[0].Probe.URL = fmt.Sprintf("%s/?n=%d", server.URL, i)
+		if _, err = m.Evaluate(context.Background(), route, p, time.Minute); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(m.cache) > 1024 {
+		t.Fatalf("cache grew to %d", len(m.cache))
+	}
+}
+
+func TestOlderMeasurementCannotOverwriteNewer(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var count atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if count.Add(1) == 1 {
+			close(entered)
+			<-release
+			w.WriteHeader(503)
+			return
+		}
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer server.Close()
+	box, err := engine.Start(context.Background(), []byte(`{"log":{"disabled":true},"outbounds":[{"type":"direct","tag":"candidate"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer box.Close()
+	out, _ := box.Outbound().Outbound("candidate")
+	route, _ := NewRoute(out)
+	m := new(Monitor)
+	p := Profile{Name: "race", Rounds: 1, Successes: 1, Targets: []Target{{Required: true, Probe: Probe{URL: server.URL, Status: 200, Bytes: 2, Timeout: time.Second}}}}
+	done := make(chan error, 1)
+	go func() { _, e := m.Evaluate(context.Background(), route, p, time.Minute); done <- e }()
+	<-entered
+	newer, err := m.Evaluate(context.Background(), route, p, time.Minute)
+	if err != nil || !newer.Eligible {
+		t.Fatalf("newer: %+v %v", newer, err)
+	}
+	close(release)
+	if err = <-done; err != nil {
+		t.Fatal(err)
+	}
+	cached, err := m.Evaluate(context.Background(), route, p, time.Minute)
+	if err != nil || !cached.Eligible || count.Load() != 2 {
+		t.Fatalf("cache overwritten: %+v %v calls=%d", cached, err, count.Load())
+	}
+}
