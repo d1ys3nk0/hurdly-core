@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"os"
 	"sync"
 	"time"
 
@@ -75,6 +76,11 @@ func (r *PortableRuntime) prepare(ctx context.Context, c *config.Config, registr
 		r.mu.Unlock()
 		return
 	}
+	if path := os.Getenv("HURDLY_SOURCE_STATE_FILE"); path != "" {
+		nodes, failures := loadSourceSnapshot(ctx, c.Sources, path, source.Options{})
+		r.prepareCandidates(ctx, c, registry, nodes, failures)
+		return
+	}
 	type result struct {
 		nodes []source.Candidate
 		err   error
@@ -120,6 +126,13 @@ func (r *PortableRuntime) prepare(ctx context.Context, c *config.Config, registr
 				nodes = append(nodes, n)
 			}
 		}
+	}
+	r.prepareCandidates(ctx, c, registry, nodes, failures)
+}
+
+func (r *PortableRuntime) prepareCandidates(ctx context.Context, c *config.Config, registry *selectorRegistry, nodes []source.Candidate, failures int) {
+	if ctx.Err() != nil {
+		return
 	}
 	if len(nodes) == 0 {
 		r.mu.Lock()
