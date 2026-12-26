@@ -41,6 +41,7 @@ type Config struct {
 	Username, Password string
 	Timeout            time.Duration
 	MaxBody            int64
+	ExpectedBytes      int64
 	ExpectedStatus     int
 }
 
@@ -53,7 +54,7 @@ func (c Config) Validate() error {
 	if err != nil || u == nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.Fragment != "" {
 		return errors.New("target must be an HTTP(S) URL without credentials or fragment")
 	}
-	if c.Timeout <= 0 || c.Timeout > 5*time.Minute || c.MaxBody <= 0 || c.MaxBody > 16<<20 || c.ExpectedStatus < 100 || c.ExpectedStatus > 599 {
+	if c.Timeout <= 0 || c.Timeout > 5*time.Minute || c.MaxBody <= 0 || c.MaxBody > 16<<20 || c.ExpectedBytes < 0 || c.ExpectedBytes > c.MaxBody || c.ExpectedStatus < 100 || c.ExpectedStatus > 599 {
 		return errors.New("invalid timeout, body limit or expected status")
 	}
 	return nil
@@ -96,7 +97,7 @@ func Probe(ctx context.Context, c Config) (s Snapshot) {
 		}
 		return
 	}
-	if n == 0 || n > c.MaxBody {
+	if n == 0 || n > c.MaxBody || (c.ExpectedBytes > 0 && n != c.ExpectedBytes) {
 		return
 	}
 	s.Result = Success

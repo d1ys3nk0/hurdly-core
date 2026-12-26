@@ -25,6 +25,7 @@ func runWatchdog(ctx context.Context, args []string, stdout, stderr io.Writer) i
 	fs.StringVar(&status, "status-file", "", "private shared status file")
 	fs.DurationVar(&cfg.Timeout, "timeout", 10*time.Second, "transfer timeout")
 	fs.DurationVar(&interval, "interval", time.Minute, "interval between completions")
+	fs.Int64Var(&cfg.ExpectedBytes, "expected-bytes", 0, "expected response size (zero disables exact check)")
 	fs.Int64Var(&cfg.MaxBody, "max-body", 1<<20, "maximum response bytes")
 	fs.IntVar(&cfg.ExpectedStatus, "expected-status", 200, "expected HTTP status")
 	fs.BoolVar(&once, "once", false, "run one transfer")

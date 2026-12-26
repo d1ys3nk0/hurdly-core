@@ -40,3 +40,13 @@ func TestWatchdogUsesPrivateProxyCredentials(t *testing.T) {
 		t.Fatalf("code=%d output=%s error=%s", code, out.String(), stderr.String())
 	}
 }
+
+func TestWatchdogExpectedTransferLength(t *testing.T) {
+	p := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("proxy page")) }))
+	defer p.Close()
+	var out, stderr bytes.Buffer
+	code := runWatchdog(context.Background(), []string{"-proxy", p.URL, "-target", "http://fixture.invalid", "-status-file", filepath.Join(t.TempDir(), "status"), "-expected-bytes", "2", "-once"}, &out, &stderr)
+	if code != 1 || !strings.Contains(out.String(), `"result":"failed"`) {
+		t.Fatalf("code=%d output=%s error=%s", code, out.String(), stderr.String())
+	}
+}
