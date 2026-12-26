@@ -177,7 +177,7 @@ func Handler(token string, backend Backend, hub *Hub) (http.Handler, error) {
 		if enc.Encode(Event{Sequence: seq, Type: "snapshot", Snapshot: &s}) != nil {
 			return
 		}
-		if controller.Flush() != nil {
+		if controller.Flush() != nil || controller.SetWriteDeadline(time.Time{}) != nil {
 			return
 		}
 		for {
@@ -194,7 +194,7 @@ func Handler(token string, backend Backend, hub *Hub) (http.Handler, error) {
 				if enc.Encode(event) != nil {
 					return
 				}
-				if controller.Flush() != nil {
+				if controller.Flush() != nil || controller.SetWriteDeadline(time.Time{}) != nil {
 					return
 				}
 			}

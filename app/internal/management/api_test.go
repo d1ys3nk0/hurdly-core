@@ -201,3 +201,33 @@ func TestSlowSubscriberRetainsSlotUntilHandlerExits(t *testing.T) {
 		t.Fatal("slot not released")
 	}
 }
+
+func TestEventStreamSurvivesIdleWriteDeadline(t *testing.T) {
+	hub, _ := management.NewHub(1, 1)
+	handler, _ := management.Handler("token", backend{}, hub)
+	listener, err := management.Listen("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &http.Server{Handler: handler, ReadHeaderTimeout: time.Second}
+	go server.Serve(listener)
+	defer server.Close()
+	client, _ := management.NewClient(listener.Addr().String(), "token")
+	ctx, cancel := context.WithTimeout(context.Background(), 9*time.Second)
+	defer cancel()
+	response, err := client.Do(ctx, "GET", "/v1/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	decoder := json.NewDecoder(response.Body)
+	var event management.Event
+	if err = decoder.Decode(&event); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(5500 * time.Millisecond)
+	hub.Publish()
+	if err = decoder.Decode(&event); err != nil || event.Type != "update" {
+		t.Fatalf("idle update: %+v %v", event, err)
+	}
+}
