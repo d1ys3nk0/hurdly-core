@@ -161,52 +161,61 @@ func (c *Config) validate() error {
 	}
 	var addresses []endpoint
 	tunSeen := false
-	for _, s := range c.Sources {
+	for i, s := range c.Sources {
 		if s.Name == "" || s.Path == "" || sources[s.Name] {
-			return invalid("source")
+			return fmt.Errorf("sources[%d]: name or path missing, or duplicate name", i)
 		}
 		sources[s.Name] = true
 	}
-	for _, h := range c.HealthProfiles {
+	for i, h := range c.HealthProfiles {
 		if h.Name == "" || profiles[h.Name] || h.Rounds < 1 || h.Successes < 1 || h.Successes > h.Rounds {
-			return invalid("health profile name or success threshold")
+			return fmt.Errorf("health_profiles[%d]: invalid name or success threshold", i)
 		}
 		profiles[h.Name] = true
 	}
-	for _, p := range c.Pools {
-		if p.Name == "" || pools[p.Name].Name != "" || !profiles[p.HealthProfile] || len(p.Sources) == 0 {
-			return invalid("pool name, source list or health profile reference")
+	for i, p := range c.Pools {
+		if p.Name == "" || pools[p.Name].Name != "" {
+			return fmt.Errorf("pools[%d]: missing or duplicate name", i)
+		}
+		if !profiles[p.HealthProfile] {
+			return fmt.Errorf("pools[%d]: unknown health profile reference", i)
+		}
+		if len(p.Sources) == 0 {
+			return fmt.Errorf("pools[%d]: source list is empty", i)
 		}
 		seen := map[string]bool{}
 		for _, s := range p.Sources {
-			if !sources[s] || seen[s] {
-				return invalid("pool source reference")
+			if !sources[s] {
+				return fmt.Errorf("pools[%d]: unknown source reference", i)
+			}
+			if seen[s] {
+				return fmt.Errorf("pools[%d]: duplicate source reference", i)
 			}
 			seen[s] = true
 		}
 		switch p.Affinity {
 		case "", "source-ip", "username", "destination", "source-ip-destination":
 		default:
-			return invalid("affinity")
+			return fmt.Errorf("pools[%d]: invalid affinity", i)
 		}
 		pools[p.Name] = p
 	}
-	for _, p := range c.Policies {
+	for i, p := range c.Policies {
 		if p.Name == "" || policies[p.Name] {
-			return invalid("policy")
+			return fmt.Errorf("policies[%d]: missing or duplicate name", i)
 		}
 		if p.Fallback != "" && p.Fallback != "block" && p.Fallback != "direct" {
-			return invalid("policy fallback: direct requires disabled kill switch; use block or direct")
+			return fmt.Errorf("policies[%d]: invalid fallback or direct fallback with kill switch enabled", i)
 		}
 		if p.Fallback == "direct" && p.KillSwitchEnabled() {
-			return invalid("policy fallback: direct requires disabled kill switch; use block or direct")
+			return fmt.Errorf("policies[%d]: invalid fallback or direct fallback with kill switch enabled", i)
 		}
 		policies[p.Name] = true
 	}
-	for _, l := range c.Listeners {
+	for i, l := range c.Listeners {
 		p, ok := pools[l.Pool]
 		if l.Name == "" || names[l.Name] || !ok || !policies[l.Policy] {
-			return invalid("listener name, pool or policy reference")
+			return fmt.Errorf("listeners[%d]: missing or duplicate name, or unknown pool or policy reference", i)
 		}
 		names[l.Name] = true
 		if l.Type != "http" && l.Type != "socks5" && l.Type != "tun" {

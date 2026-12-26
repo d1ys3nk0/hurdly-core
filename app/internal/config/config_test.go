@@ -63,3 +63,20 @@ func TestInvalidConfiguration(t *testing.T) {
 		})
 	}
 }
+
+func TestPoolReferenceDiagnostics(t *testing.T) {
+	base := `{"sources":[{"name":"s","path":"nodes"}],"health_profiles":[{"name":"h","rounds":1,"successes":1}],"pools":[{"name":"p","sources":["s"],"health_profile":"h"}],"policies":[{"name":"r"}],"listeners":[{"name":"l","type":"http","listen":"127.0.0.1:8080","pool":"p","policy":"r"}]}`
+	for _, tc := range []struct{ old, replacement, want string }{
+		{`"health_profile":"h"`, `"health_profile":"secret-value"`, "pools[0]: unknown health profile reference"},
+		{`"sources":["s"]`, `"sources":["secret-value"]`, "pools[0]: unknown source reference"},
+	} {
+		path := filepath.Join(t.TempDir(), "config.json")
+		if err := os.WriteFile(path, []byte(strings.Replace(base, tc.old, tc.replacement, 1)), 0600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := config.Load(path)
+		if err == nil || err.Error() != tc.want {
+			t.Fatalf("got %v, want %q", err, tc.want)
+		}
+	}
+}
