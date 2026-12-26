@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/signal"
@@ -44,7 +45,18 @@ func run(path string) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	instance, err := engine.Start(ctx, data)
+	var fields map[string]json.RawMessage
+	_ = json.Unmarshal(data, &fields)
+	var instance interface{ Close() error }
+	if _, portable := fields["listeners"]; portable {
+		c, err := config.Load(path)
+		if err != nil {
+			return err
+		}
+		instance, err = engine.StartPortable(ctx, c, nil)
+	} else {
+		instance, err = engine.Start(ctx, data)
+	}
 	if err != nil {
 		return err
 	}

@@ -148,3 +148,60 @@ func isExitOne(err error) bool {
 	var exit *exec.ExitError
 	return errors.As(err, &exit) && exit.ExitCode() == 1
 }
+
+func TestPortableRunColdStart(t *testing.T) {
+	binary := filepath.Join(t.TempDir(), "hurdly")
+	if out, err := exec.Command("go", "build", "-tags", "with_quic,with_utls", "-o", binary, ".").CombinedOutput(); err != nil {
+		t.Fatalf("build: %v: %s", err, out)
+	}
+	dest := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, "direct") }))
+	defer dest.Close()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := l.Addr().String()
+	l.Close()
+	data := fmt.Sprintf(`{"sources":[{"name":"s","path":"unused"}],"health_profiles":[{"name":"h","rounds":1,"successes":1}],"pools":[{"name":"p","sources":["s"],"health_profile":"h"}],"policies":[{"name":"r","default_action":"direct"}],"listeners":[{"name":"l","type":"http","listen":%q,"pool":"p","policy":"r","allowed_sources":["127.0.0.0/8"]}]}`, addr)
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err = os.WriteFile(path, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(binary, "run", path)
+	cmd.Env = []string{"PATH="}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err = cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if cmd.ProcessState == nil {
+			cmd.Process.Kill()
+			cmd.Wait()
+		}
+	}()
+	proxyURL := &url.URL{Scheme: "http", Host: addr}
+	client := http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}, Timeout: time.Second}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		resp, e := client.Get(dest.URL)
+		if e == nil {
+			body, e := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if e != nil || string(body) != "direct" {
+				t.Fatalf("response %q: %v", body, e)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("portable listener: %v, %s", e, stderr.String())
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if err = cmd.Process.Signal(os.Interrupt); err != nil {
+		t.Fatal(err)
+	}
+	if err = cmd.Wait(); err != nil {
+		t.Fatalf("stop: %v: %s", err, stderr.String())
+	}
+}

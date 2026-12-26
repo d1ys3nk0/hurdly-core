@@ -1,0 +1,168 @@
+package engine
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+	"sort"
+	"strconv"
+
+	"github.com/d1ys3nk0/hurdly/app/internal/config"
+	"github.com/d1ys3nk0/hurdly/app/internal/routing"
+	box "github.com/sagernet/sing-box"
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/adapter/outbound"
+	"github.com/sagernet/sing-box/include"
+	"github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing-box/option"
+	singjson "github.com/sagernet/sing/common/json"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/service"
+)
+
+type portableDispatcher struct {
+	outbound.Adapter
+	router      *routing.Router
+	out         adapter.OutboundManager
+	connections adapter.ConnectionManager
+	pools       map[string]string
+	sources     map[string][]netip.Prefix
+}
+
+func (d *portableDispatcher) DialContext(context.Context, string, M.Socksaddr) (net.Conn, error) {
+	return nil, errors.New("unsupported dial")
+}
+func (d *portableDispatcher) ListenPacket(context.Context, M.Socksaddr) (net.PacketConn, error) {
+	return nil, errors.New("unsupported packet")
+}
+func (d *portableDispatcher) NewConnection(ctx context.Context, conn net.Conn, m adapter.InboundContext, close N.CloseHandlerFunc) {
+	prefixes := d.sources[m.Inbound]
+	if len(prefixes) > 0 {
+		allowed := false
+		for _, prefix := range prefixes {
+			if prefix.Contains(m.Source.Addr.Unmap()) {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			_ = N.CloseOnHandshakeFailure(conn, close, errors.New("source denied"))
+			return
+		}
+	}
+
+	decision := d.router.Decide(m.Inbound, m.Destination.AddrString())
+	tag := ""
+	switch decision.Action {
+	case "direct":
+		tag = "hurdly-direct"
+	case "proxy":
+		tag = d.pools[decision.Pool]
+	}
+	target, ok := d.out.Outbound(tag)
+	if !ok || tag == "" {
+		_ = N.CloseOnHandshakeFailure(conn, close, errors.New("route unavailable"))
+		return
+	}
+	d.connections.NewConnection(ctx, target, conn, m, close)
+}
+
+// StartPortable starts a portable configuration. poolExits is a snapshot supplied by
+// a qualifying pool owner; missing pools fail closed. Values are sing-box outbound
+// options and are never inferred from unqualified source candidates.
+func StartPortable(ctx context.Context, c *config.Config, poolExits map[string]json.RawMessage) (*box.Box, error) {
+	router, err := routing.New(c)
+	if err != nil {
+		return nil, err
+	}
+	inbounds := make([]any, 0, len(c.Listeners))
+	sources := map[string][]netip.Prefix{}
+	for _, l := range c.Listeners {
+		if l.Type == "tun" || l.UDP {
+			return nil, errors.New("TUN and UDP are not supported by portable runtime yet")
+		}
+		if l.Type != "http" && l.Type != "socks5" {
+			return nil, errors.New("unsupported listener")
+		}
+		if l.Authentication && len(l.Users) == 0 {
+			return nil, errors.New("authenticated listener requires users")
+		}
+		if !l.Authentication && len(l.AllowedSources) == 0 {
+			return nil, errors.New("unauthenticated listener requires source restrictions")
+		}
+		for _, s := range l.AllowedSources {
+			p, e := netip.ParsePrefix(s)
+			if e != nil {
+				return nil, errors.New("invalid source restriction")
+			}
+			sources[l.Name] = append(sources[l.Name], p)
+		}
+		host, port, e := net.SplitHostPort(l.Listen)
+		if e != nil {
+			return nil, errors.New("invalid listener")
+		}
+		n, e := strconv.Atoi(port)
+		if e != nil || n < 1 || n > 65535 {
+			return nil, errors.New("invalid listener")
+		}
+		kind := l.Type
+		if kind == "socks5" {
+			kind = "socks"
+		}
+		in := map[string]any{"type": kind, "tag": l.Name, "listen": host, "listen_port": n}
+		if l.Authentication {
+			in["users"] = l.Users
+		}
+		inbounds = append(inbounds, in)
+	}
+	outbounds := []any{map[string]any{"type": "hurdly-dispatch", "tag": "hurdly-dispatch"}, map[string]any{"type": "direct", "tag": "hurdly-direct"}}
+	poolTags := map[string]string{}
+	names := make([]string, 0, len(poolExits))
+	for name := range poolExits {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for i, name := range names {
+		var value map[string]any
+		if json.Unmarshal(poolExits[name], &value) != nil || value == nil {
+			return nil, errors.New("invalid pool exit")
+		}
+		kind, _ := value["type"].(string)
+		if kind != "http" && kind != "socks" {
+			return nil, errors.New("unsupported pool exit")
+		}
+		if _, ok := value["detour"]; ok {
+			return nil, errors.New("pool detour unsupported")
+		}
+		tag := fmt.Sprintf("hurdly-pool-%d", i)
+		value["tag"] = tag
+		outbounds = append(outbounds, value)
+		poolTags[name] = tag
+	}
+	data, err := json.Marshal(map[string]any{"log": map[string]any{"disabled": true}, "inbounds": inbounds, "outbounds": outbounds, "route": map[string]any{"final": "hurdly-dispatch"}})
+	if err != nil {
+		return nil, errors.New("invalid portable configuration")
+	}
+	registry := include.OutboundRegistry()
+	outbound.Register[struct{}](registry, "hurdly-dispatch", func(ctx context.Context, _ adapter.Router, _ log.ContextLogger, tag string, _ struct{}) (adapter.Outbound, error) {
+		return &portableDispatcher{Adapter: outbound.NewAdapter("hurdly-dispatch", tag, []string{N.NetworkTCP}, nil), router: router, out: service.FromContext[adapter.OutboundManager](ctx), connections: service.FromContext[adapter.ConnectionManager](ctx), pools: poolTags, sources: sources}, nil
+	})
+	ctx = box.Context(service.ExtendContext(ctx), include.InboundRegistry(), registry, include.EndpointRegistry(), include.DNSTransportRegistry(), include.ServiceRegistry(), include.CertificateProviderRegistry())
+	opts, err := singjson.UnmarshalExtendedContext[option.Options](ctx, data)
+	if err != nil {
+		return nil, errors.New("invalid engine options")
+	}
+	instance, err := box.New(box.Options{Context: ctx, Options: opts})
+	if err != nil {
+		return nil, errors.New("cannot construct portable engine")
+	}
+	if err = instance.Start(); err != nil {
+		_ = instance.Close()
+		return nil, errors.New("cannot start portable engine")
+	}
+	return instance, nil
+}
