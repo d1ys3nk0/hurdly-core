@@ -1,6 +1,6 @@
 # Hurdly
 
-Hurdly is an independent proxy gateway and VPN project. The current entrypoint runs an embedded sing-box engine using a sing-box JSON configuration. Hurdly policy and gateway management are not implemented yet.
+Hurdly is an independent proxy gateway and VPN project. The entrypoint runs an embedded sing-box engine with a portable Hurdly configuration or a raw sing-box JSON configuration. Portable configuration supports policies, pools and optional authenticated local controls; see [management controls](app/docs/management.md).
 
 ## Build and test
 

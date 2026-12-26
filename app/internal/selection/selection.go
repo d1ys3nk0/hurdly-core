@@ -129,3 +129,13 @@ func (s *Selector) Pin(ctx context.Context, id string) error {
 	s.mu.Unlock()
 	return nil
 }
+
+// ManualPin returns the accepted manual pin, whether or not it remains eligible.
+func (s *Selector) ManualPin() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.mode != "manual" {
+		return ""
+	}
+	return s.current
+}

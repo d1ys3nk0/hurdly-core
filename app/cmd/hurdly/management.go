@@ -56,7 +56,7 @@ func (m *managedRuntime) Snapshot(context.Context) (management.Snapshot, error) 
 		if err != nil {
 			return s, err
 		}
-		s.Pools = append(s.Pools, management.Pool{Name: p.Name, Ready: state.State == pool.Ready})
+		s.Pools = append(s.Pools, management.Pool{Name: p.Name, Ready: state.State == pool.Ready, Selected: m.runtime.ManualPin(p.Name)})
 		for _, v := range state.Active {
 			s.Servers = append(s.Servers, management.Server{Name: v.ID, Pool: p.Name, Available: true})
 		}

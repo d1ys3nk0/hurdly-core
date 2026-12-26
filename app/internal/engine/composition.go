@@ -241,3 +241,12 @@ func (r *PortableRuntime) Close() error {
 	})
 	return r.closeErr
 }
+
+// ManualPin returns the accepted manual pin for a pool, if any.
+func (r *PortableRuntime) ManualPin(name string) string {
+	p := r.pools[name]
+	if p == nil || p.selector == nil {
+		return ""
+	}
+	return p.selector.ManualPin()
+}

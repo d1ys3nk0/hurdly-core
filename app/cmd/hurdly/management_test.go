@@ -214,5 +214,19 @@ func TestCLISelectAndResurvey(t *testing.T) {
 		time.Sleep(25 * time.Millisecond)
 	}
 	run("select", "p", snapshot.Servers[0].Name)
+	if e = json.Unmarshal(run("status"), &snapshot); e != nil || len(snapshot.Pools) != 1 || snapshot.Pools[0].Selected != snapshot.Servers[0].Name {
+		t.Fatalf("pin status: %+v %v", snapshot, e)
+	}
+	client, _ := management.NewClient(address, strings.Repeat("t", 32))
+	response, e := client.Do(context.Background(), "GET", "/v1/events", nil)
+	if e != nil {
+		t.Fatal(e)
+	}
+	var event management.Event
+	e = json.NewDecoder(response.Body).Decode(&event)
+	response.Body.Close()
+	if e != nil || event.Snapshot == nil || event.Snapshot.Pools[0].Selected != snapshot.Servers[0].Name {
+		t.Fatalf("reconnect: %+v %v", event, e)
+	}
 	run("resurvey", "p")
 }
