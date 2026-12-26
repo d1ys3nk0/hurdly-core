@@ -2,7 +2,7 @@
 
 # Standalone gateway acceptance evidence
 
-This is a bounded fixture report, not a production or Xray compatibility certification. The source candidate was `c5558fd533dfc35d1bf0390b942131fdbe263650`. A clean `git archive` of that revision was cross-compiled for Linux arm64 with `CGO_ENABLED=0` and `-tags with_quic,with_utls`. The binary ran directly in a disposable Docker container with `--network none`, a read-only root and a temporary writable directory. Its process environment contained only an empty `PATH`; no PDM or Tailscale integration was configured. All servers and clients were synthetic loopback fixtures. The isolated engine logs reported a missing default interface, as expected in this environment, while the named tests passed.
+This is a bounded fixture report, not a production or Xray compatibility certification. The initial smoke and engine fixtures used source candidate `c5558fd533dfc35d1bf0390b942131fdbe263650`; the executable client fixture below was added later. A clean `git archive` of the initial revision was cross-compiled for Linux arm64 with `CGO_ENABLED=0` and `-tags with_quic,with_utls`. The binary ran directly in a disposable Docker container with `--network none`, a read-only root and a temporary writable directory. Its process environment contained only an empty `PATH`; no PDM or Tailscale integration was configured. All servers and clients were synthetic loopback fixtures. The isolated engine logs reported a missing default interface, as expected in this environment, while the named tests passed.
 
 ## Observations
 
