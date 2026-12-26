@@ -17,18 +17,18 @@ func TestInheritSelectionState(t *testing.T) {
 	expiry := time.Now().Add(time.Minute)
 	a := &Selector{mode: "sticky"}
 	a.ConfigureSticky("username", true, time.Minute, 10)
-	a.sticky.entries["tcp|alice"] = assignment{id: "member-a", expires: expiry}
+	a.sticky.entries["alice"] = assignment{id: "member-a", expires: expiry}
 	b := &Selector{mode: "sticky"}
 	b.ConfigureSticky("username", true, time.Minute, 10)
 	if err := b.InheritState(a); err != nil {
 		t.Fatal(err)
 	}
-	got := b.sticky.entries["tcp|alice"]
+	got := b.sticky.entries["alice"]
 	if got.id != "member-a" || !got.expires.Equal(expiry) {
 		t.Fatalf("assignment changed: %+v", got)
 	}
-	a.sticky.entries["tcp|alice"] = assignment{id: "changed"}
-	if b.sticky.entries["tcp|alice"].id != "member-a" {
+	a.sticky.entries["alice"] = assignment{id: "changed"}
+	if b.sticky.entries["alice"].id != "member-a" {
 		t.Fatal("assignment map is shared")
 	}
 	incompatible := &Selector{mode: "sticky"}

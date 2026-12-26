@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -18,6 +19,7 @@ import (
 	"github.com/d1ys3nk0/hurdly/app/internal/engine"
 	"github.com/d1ys3nk0/hurdly/app/internal/health"
 	"github.com/d1ys3nk0/hurdly/app/internal/pool"
+	"github.com/d1ys3nk0/hurdly/app/internal/routing"
 	"github.com/d1ys3nk0/hurdly/app/internal/source"
 	"golang.org/x/net/proxy"
 )
@@ -373,5 +375,289 @@ func TestPortableSOCKSUDPConfiguredRelay(t *testing.T) {
 	n, err := udp.Read(b)
 	if err != nil || n < 2 || string(b[n-2:n]) != "ok" {
 		t.Fatalf("relay reply %v %v", b[:n], err)
+	}
+}
+
+func TestUDPStrategiesExcludeTCPOnlyCandidate(t *testing.T) {
+	for _, mode := range []string{"failover", "fastest", "round-robin", "least-connections", "weighted", "sticky", "manual"} {
+		t.Run(mode, func(t *testing.T) {
+			fixture := startUDPProxyFixture(t)
+			tcpOnly := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != "CONNECT" || r.Host != fixture.EchoAddress {
+					http.Error(w, "denied", 403)
+					return
+				}
+				upstream, err := net.DialTimeout("tcp", fixture.EchoAddress, time.Second)
+				if err != nil {
+					return
+				}
+				defer upstream.Close()
+				client, _, err := w.(http.Hijacker).Hijack()
+				if err != nil {
+					return
+				}
+				defer client.Close()
+				_, _ = io.WriteString(client, "HTTP/1.1 200 Connection Established\r\n\r\n")
+				go func() { _, _ = io.Copy(upstream, client); _ = upstream.Close() }()
+				_, _ = io.Copy(client, upstream)
+			}))
+			defer tcpOnly.Close()
+			socksSource := "socks://" + fixture.SOCKSAddress
+			inputs := []source.Input{{Name: "udp", Data: []byte(socksSource)}, {Name: "tcp", Data: []byte(tcpOnly.URL)}}
+			nodes, err := source.Import(context.Background(), inputs, source.Options{})
+			if err != nil || len(nodes) != 2 {
+				t.Fatalf("nodes %v %v", nodes, err)
+			}
+			udpID, tcpID := nodes[0].ID, nodes[1].ID
+			path := filepath.Join(t.TempDir(), "nodes")
+			if err = os.WriteFile(path, []byte(socksSource+"\n"+tcpOnly.URL), 0600); err != nil {
+				t.Fatal(err)
+			}
+			l, err := net.Listen("tcp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			addr := l.Addr().String()
+			l.Close()
+			cfg := &config.Config{Sources: []config.Source{{Name: "s", Path: path}}, HealthProfiles: []config.HealthProfile{{Name: "h", Rounds: 1, Successes: 1, Targets: []config.HealthTarget{{URL: "http://" + fixture.EchoAddress, Bytes: 2}}, UDP: &config.HealthUDPProbe{Address: fixture.EchoAddress, Request: "probe", Expected: "probe", TimeoutMS: 250}}}, Pools: []config.Pool{{Name: "p", Sources: []string{"s"}, HealthProfile: "h", Strategy: mode}}, Policies: []config.Policy{{Name: "r"}}, Listeners: []config.Listener{{Name: "l", Type: "socks5", Listen: addr, Pool: "p", Policy: "r", UDP: true, AllowedSources: []string{"127.0.0.0/8"}}}}
+			events := make(chan string, 20)
+			rt, err := engine.StartPortableRuntime(context.Background(), cfg, engine.PortableOptions{OnSelected: func(_ routing.Decision, id string) { events <- id }})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rt.Close()
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				snap, e := rt.Snapshot("p")
+				ready := false
+				for _, m := range snap.Active {
+					if m.ID == udpID && m.UDPAvailable {
+						ready = true
+					}
+					if m.ID == tcpID && m.UDPAvailable {
+						t.Fatal("TCP-only node qualified for UDP")
+					}
+				}
+				if e == nil && len(snap.Active) == 2 && ready {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("qualification %+v %v", snap, e)
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			if mode == "manual" {
+				if err = rt.Pin(context.Background(), "p", tcpID); err != nil {
+					t.Fatal(err)
+				}
+				dialer, e := proxy.SOCKS5("tcp", addr, nil, &net.Dialer{Timeout: time.Second})
+				if e != nil {
+					t.Fatal(e)
+				}
+				tcp, e := dialer.Dial("tcp", fixture.EchoAddress)
+				if e != nil {
+					t.Fatalf("TCP-only candidate unavailable: %v", e)
+				}
+				_ = tcp.SetDeadline(time.Now().Add(time.Second))
+				_, e = io.WriteString(tcp, "GET / HTTP/1.0\r\n\r\n")
+				if e != nil {
+					t.Fatal(e)
+				}
+				response, e := http.ReadResponse(bufio.NewReader(tcp), nil)
+				if e != nil {
+					t.Fatal(e)
+				}
+				_, _ = io.Copy(io.Discard, response.Body)
+				response.Body.Close()
+				tcp.Close()
+				select {
+				case id := <-events:
+					if id != tcpID {
+						t.Fatal("wrong TCP candidate")
+					}
+				case <-time.After(time.Second):
+					t.Fatal("TCP selection missing")
+				}
+				if err = exchangeUDPAssociation(addr, fixture.EchoAddress); err == nil {
+					t.Fatal("manual TCP-only pin sent UDP")
+				}
+				if err = rt.Pin(context.Background(), "p", udpID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			results := make(chan error, 2)
+			start := make(chan struct{})
+			for i := 0; i < 2; i++ {
+				go func() { <-start; results <- exchangeUDPAssociation(addr, fixture.EchoAddress) }()
+			}
+			close(start)
+			for i := 0; i < 2; i++ {
+				if e := <-results; e != nil {
+					t.Fatal(e)
+				}
+			}
+			for i := 0; i < 2; i++ {
+				select {
+				case id := <-events:
+					if id != udpID {
+						t.Fatalf("selected TCP-only member %s", id)
+					}
+				case <-time.After(time.Second):
+					t.Fatal("selection not observed")
+				}
+			}
+		})
+	}
+}
+
+func exchangeUDPAssociation(addr, target string) error {
+	c, err := net.DialTimeout("tcp", addr, time.Second)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(time.Second))
+	if _, err = c.Write([]byte{5, 1, 0}); err != nil {
+		return err
+	}
+	auth := make([]byte, 2)
+	if _, err = io.ReadFull(c, auth); err != nil {
+		return err
+	}
+	if auth[1] != 0 {
+		return fmt.Errorf("authentication rejected")
+	}
+	if _, err = c.Write([]byte{5, 3, 0, 1, 0, 0, 0, 0, 0, 0}); err != nil {
+		return err
+	}
+	reply := make([]byte, 10)
+	if _, err = io.ReadFull(c, reply); err != nil {
+		return err
+	}
+	if reply[1] != 0 {
+		return fmt.Errorf("associate rejected")
+	}
+	udp, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IP(reply[4:8]), Port: int(reply[8])<<8 | int(reply[9])})
+	if err != nil {
+		return err
+	}
+	defer udp.Close()
+	_ = udp.SetDeadline(time.Now().Add(400 * time.Millisecond))
+	_, port, _ := net.SplitHostPort(target)
+	nport, _ := strconv.Atoi(port)
+	packet := []byte{0, 0, 0, 1, 127, 0, 0, 1, byte(nport >> 8), byte(nport), 'o', 'k'}
+	if _, err = udp.Write(packet); err != nil {
+		return err
+	}
+	b := make([]byte, 128)
+	n, err := udp.Read(b)
+	if err != nil {
+		return err
+	}
+	if n < 2 || string(b[n-2:n]) != "ok" {
+		return fmt.Errorf("unexpected UDP reply")
+	}
+	return nil
+}
+
+func TestStrictStickyUDPDoesNotEscapeTCPOnlyAssignment(t *testing.T) {
+	fixture := startUDPProxyFixture(t)
+	socks := "socks://" + fixture.SOCKSAddress
+	parsed, err := source.Import(context.Background(), []source.Input{{Name: "u", Data: []byte(socks)}}, source.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	udpID := parsed[0].ID
+	var tcpOnly *httptest.Server
+	var tcpID string
+	for i := 0; i < 64; i++ {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != "CONNECT" || r.Host != fixture.EchoAddress {
+				http.Error(w, "denied", 403)
+				return
+			}
+			upstream, e := net.DialTimeout("tcp", fixture.EchoAddress, time.Second)
+			if e != nil {
+				return
+			}
+			defer upstream.Close()
+			client, _, e := w.(http.Hijacker).Hijack()
+			if e != nil {
+				return
+			}
+			defer client.Close()
+			_, _ = io.WriteString(client, "HTTP/1.1 200 Connection Established\r\n\r\n")
+			go func() { _, _ = io.Copy(upstream, client); _ = upstream.Close() }()
+			_, _ = io.Copy(client, upstream)
+		}))
+		nodes, e := source.Import(context.Background(), []source.Input{{Name: "t", Data: []byte(server.URL)}}, source.Options{})
+		if e != nil {
+			server.Close()
+			t.Fatal(e)
+		}
+		if nodes[0].ID < udpID {
+			tcpOnly = server
+			tcpID = nodes[0].ID
+			break
+		}
+		server.Close()
+	}
+	if tcpOnly == nil {
+		t.Skip("could not create lower-sorted TCP candidate")
+	}
+	defer tcpOnly.Close()
+	path := filepath.Join(t.TempDir(), "nodes")
+	if err = os.WriteFile(path, []byte(socks+"\n"+tcpOnly.URL), 0600); err != nil {
+		t.Fatal(err)
+	}
+	l, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := l.Addr().String()
+	l.Close()
+	cfg := &config.Config{Sources: []config.Source{{Name: "s", Path: path}}, HealthProfiles: []config.HealthProfile{{Name: "h", Rounds: 1, Successes: 1, Targets: []config.HealthTarget{{URL: "http://" + fixture.EchoAddress, Bytes: 2}}, UDP: &config.HealthUDPProbe{Address: fixture.EchoAddress, Request: "probe", Expected: "probe", TimeoutMS: 250}}}, Pools: []config.Pool{{Name: "p", Sources: []string{"s"}, HealthProfile: "h", Strategy: "sticky", StickyStrict: true}}, Policies: []config.Policy{{Name: "r"}}, Listeners: []config.Listener{{Name: "l", Type: "socks5", Listen: addr, Pool: "p", Policy: "r", UDP: true, AllowedSources: []string{"127.0.0.0/8"}}}}
+	events := make(chan string, 10)
+	rt, err := engine.StartPortableRuntime(context.Background(), cfg, engine.PortableOptions{OnSelected: func(_ routing.Decision, id string) { events <- id }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		snap, e := rt.Snapshot("p")
+		ready := false
+		for _, m := range snap.Active {
+			if m.ID == udpID && m.UDPAvailable {
+				ready = true
+			}
+		}
+		if e == nil && len(snap.Active) == 2 && ready {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("qualification %+v %v", snap, e)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	dialer, err := proxy.SOCKS5("tcp", addr, nil, &net.Dialer{Timeout: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := dialer.Dial("tcp", fixture.EchoAddress)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	select {
+	case id := <-events:
+		if id != tcpID {
+			t.Fatalf("TCP assigned %s, expected %s", id, tcpID)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("missing TCP selection")
+	}
+	if err = exchangeUDPAssociation(addr, fixture.EchoAddress); err == nil {
+		t.Fatal("strict affinity reassigned TCP-only key to UDP exit")
 	}
 }

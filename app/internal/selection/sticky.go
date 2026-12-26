@@ -79,11 +79,6 @@ func (s *Selector) selectSticky(f Flow) (candidateroute.Candidate, error) {
 	if key == "" {
 		return candidateroute.Candidate{}, ErrUnavailable
 	}
-	if f.UDP {
-		key = "udp|" + key
-	} else {
-		key = "tcp|" + key
-	}
 	now := time.Now()
 	for k, a := range st.entries {
 		if !now.Before(a.expires) {
