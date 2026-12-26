@@ -67,18 +67,23 @@ func TestProgressiveAndFullAreIndependent(t *testing.T) {
 
 type fixtureOutbound struct {
 	adapter.Outbound
-	calls atomic.Int32
+	calls     atomic.Int32
+	failAfter int32
 }
 
 func (f *fixtureOutbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
-	f.calls.Add(1)
+	call := f.calls.Add(1)
 	client, server := net.Pipe()
 	go func() {
 		defer server.Close()
 		req, err := http.ReadRequest(bufio.NewReader(server))
 		if err == nil {
 			req.Body.Close()
-			_, _ = io.WriteString(server, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx")
+			status := "200 OK"
+			if f.failAfter > 0 && call > f.failAfter {
+				status = "503 Unavailable"
+			}
+			_, _ = io.WriteString(server, "HTTP/1.1 "+status+"\r\nContent-Length: 1\r\n\r\nx")
 		}
 	}()
 	return client, nil
@@ -152,5 +157,52 @@ func TestBoundedRankingAndDegraded(t *testing.T) {
 	}
 	if s = p.Snapshot(); s.State != Degraded || !s.Complete || len(s.Active) != 0 {
 		t.Fatalf("empty: %+v", s)
+	}
+}
+
+func TestMinimumSuccessesAndPriority(t *testing.T) {
+	out := &fixtureOutbound{failAfter: 1}
+	route, err := health.NewRoute(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := profile()
+	p.Rounds = 3
+	p.Successes = 2
+	cfg := Config{Minimum: 1, ActiveLimit: 1, Parallel: 1, SurveyTimeout: time.Second, Profile: p}
+	pool := new(Pool)
+	if err = pool.Survey(context.Background(), cfg, []Candidate{{Source: source.Candidate{ID: "a"}, Route: route}}, new(health.Monitor)); err != nil {
+		t.Fatal(err)
+	}
+	if s := pool.Snapshot(); s.State != Degraded || len(s.Active) != 0 || out.calls.Load() != 3 {
+		t.Fatalf("threshold: calls=%d %+v", out.calls.Load(), s)
+	}
+	first, second := new(health.Route), new(health.Route)
+	order := []*health.Route{}
+	nodes := []Candidate{{Source: source.Candidate{ID: "a"}, Route: first}, {Source: source.Candidate{ID: "z"}, Route: second, PreviouslyHealthy: true}}
+	eval := func(ctx context.Context, r *health.Route, _ health.Profile) (health.Decision, error) {
+		order = append(order, r)
+		return health.Decision{}, nil
+	}
+	if err = pool.survey(context.Background(), cfg, nodes, eval); err != nil {
+		t.Fatal(err)
+	}
+	if len(order) != 2 || order[0] != second || pool.Snapshot().State != Degraded {
+		t.Fatalf("priority or cached admission: %+v", pool.Snapshot())
+	}
+}
+func TestIncompleteFullSurveyDoesNotAdmit(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	p := new(Pool)
+	cfg := Config{Minimum: 1, ActiveLimit: 1, Parallel: 1, Full: true, SurveyTimeout: time.Second, Profile: profile()}
+	nodes := []Candidate{{Source: source.Candidate{ID: "a"}, Route: new(health.Route)}, {Source: source.Candidate{ID: "b"}, Route: new(health.Route)}}
+	eval := func(ctx context.Context, r *health.Route, _ health.Profile) (health.Decision, error) {
+		cancel()
+		return health.Decision{Eligible: true, Results: [][]health.Measurement{{{OK: true, Duration: time.Millisecond}}}}, nil
+	}
+	_ = p.survey(ctx, cfg, nodes, eval)
+	s := p.Snapshot()
+	if s.State != Degraded || s.Complete || len(s.Active) != 0 {
+		t.Fatalf("incomplete: %+v", s)
 	}
 }
