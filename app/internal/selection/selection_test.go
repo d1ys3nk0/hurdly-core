@@ -1,0 +1,127 @@
+package selection_test
+
+import (
+	"bufio"
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/d1ys3nk0/hurdly/app/internal/candidateroute"
+	"github.com/d1ys3nk0/hurdly/app/internal/health"
+	"github.com/d1ys3nk0/hurdly/app/internal/pool"
+	"github.com/d1ys3nk0/hurdly/app/internal/selection"
+	"github.com/d1ys3nk0/hurdly/app/internal/source"
+)
+
+func TestQualifiedRotationAndManualPin(t *testing.T) {
+	var fail atomic.Bool
+	exit := func() *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			c, b, e := w.(http.Hijacker).Hijack()
+			if e != nil {
+				return
+			}
+			defer c.Close()
+			fmt.Fprint(c, "HTTP/1.1 200 Connection Established\r\n\r\n")
+			req, e := http.ReadRequest(bufio.NewReader(b))
+			if e != nil {
+				return
+			}
+			req.Body.Close()
+			if fail.Load() {
+				fmt.Fprint(c, "HTTP/1.1 503 Unavailable\r\nContent-Length: 1\r\n\r\nx")
+			} else {
+				fmt.Fprint(c, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx")
+			}
+		}))
+	}
+	a, b := exit(), exit()
+	defer a.Close()
+	defer b.Close()
+	ctx := context.Background()
+	nodes, err := source.Import(ctx, []source.Input{{Name: "a", Data: []byte(a.URL)}, {Name: "b", Data: []byte(b.URL)}}, source.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch, err := candidateroute.New(ctx, nodes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer batch.Close()
+	candidates := batch.Candidates()
+	profile := health.Profile{Name: "test", Rounds: 1, Successes: 1, Targets: []health.Target{{Required: true, Probe: health.Probe{URL: "http://example.test", Status: 200, Bytes: 1, Timeout: time.Second}}}}
+	p := new(pool.Pool)
+	cfg := pool.Config{Minimum: 1, ActiveLimit: 2, Parallel: 2, SurveyTimeout: time.Second, Profile: profile}
+	if err = p.Survey(ctx, cfg, candidates); err != nil {
+		t.Fatal(err)
+	}
+	failover, err := selection.New("failover", p, candidates)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := failover.Select()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 10; i++ {
+		current, err := failover.Select()
+		if err != nil || current.ID() != first.ID() {
+			t.Fatal("healthy failover exit changed")
+		}
+	}
+	fastest, err := selection.New("fastest", p, candidates)
+	if err != nil {
+		t.Fatal(err)
+	}
+	best, err := fastest.Select()
+	if err != nil || best.ID() != p.Snapshot().Active[0].ID {
+		t.Fatal("fastest did not select measured winner")
+	}
+	rr, err := selection.New("round-robin", p, candidates)
+	if err != nil {
+		t.Fatal(err)
+	}
+	x, err := rr.Select()
+	if err != nil {
+		t.Fatal(err)
+	}
+	y, err := rr.Select()
+	if err != nil {
+		t.Fatal(err)
+	}
+	z, err := rr.Select()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if x.ID() == y.ID() || x.ID() != z.ID() {
+		t.Fatal("rotation did not cycle over both eligible candidates")
+	}
+	manual, err := selection.New("manual", p, candidates)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = manual.Select(); err == nil {
+		t.Fatal("manual must start blocked")
+	}
+	if err = manual.Pin(ctx, x.ID()); err != nil {
+		t.Fatal(err)
+	}
+	fail.Store(true)
+	if err = manual.Pin(ctx, y.ID()); err == nil {
+		t.Fatal("failed verification accepted")
+	}
+	got, err := manual.Select()
+	if err != nil || got.ID() != x.ID() {
+		t.Fatal("failed pin changed prior selection")
+	}
+	if err = p.Survey(ctx, cfg, candidates); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = manual.Select(); err == nil {
+		t.Fatal("unavailable pin must block")
+	}
+}
