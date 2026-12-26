@@ -1,0 +1,234 @@
+// Package sourcestate maintains private, unqualified source snapshots.
+package sourcestate
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+
+	"github.com/d1ys3nk0/hurdly/app/internal/config"
+	"time"
+
+	"github.com/d1ys3nk0/hurdly/app/internal/source"
+)
+
+var errState = errors.New("source state unavailable")
+
+type record struct {
+	Version    int                `json:"version"`
+	Identity   string             `json:"identity"`
+	Candidates []source.Candidate `json:"candidates"`
+}
+
+// Manager serializes refreshes in this process. Snapshots contain secrets and
+// are never evidence of health or permission to serve traffic.
+type Manager struct {
+	mu             sync.Mutex
+	path, identity string
+	inputs         []source.Input
+	opts           source.Options
+	candidates     []source.Candidate
+}
+
+// Open restores a snapshot only when the complete set of source identities matches.
+func Open(path string, inputs []source.Input, opts source.Options) (*Manager, error) {
+	if path == "" || len(inputs) == 0 {
+		return nil, errState
+	}
+	copied := make([]source.Input, len(inputs))
+	for i, v := range inputs {
+		copied[i] = v
+		copied[i].Data = append([]byte(nil), v.Data...)
+	}
+	b, err := json.Marshal(copied)
+	if err != nil {
+		return nil, errState
+	}
+	h := sha256.Sum256(b)
+	m := &Manager{path: path, identity: hex.EncodeToString(h[:]), inputs: copied, opts: opts}
+	f, err := os.Open(path)
+	if os.IsNotExist(err) {
+		return m, nil
+	}
+	if err != nil {
+		return nil, errState
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
+		return nil, errState
+	}
+	data, err := io.ReadAll(io.LimitReader(f, 16<<20))
+	if err != nil {
+		return nil, errState
+	}
+	var r record
+	if json.Unmarshal(data, &r) != nil || r.Version != 1 {
+		return nil, errState
+	}
+	if r.Identity == m.identity {
+		if !validCache(r.Candidates, copied) {
+			return nil, errState
+		}
+		m.candidates = clone(r.Candidates)
+	}
+	return m, nil
+}
+
+// Snapshot returns an isolated copy. Every candidate requires a fresh health check.
+func (m *Manager) Snapshot() []source.Candidate {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return clone(m.candidates)
+}
+func clone(c []source.Candidate) []source.Candidate {
+	out := make([]source.Candidate, len(c))
+	for i, v := range c {
+		out[i] = v
+		out[i].Options = append([]byte(nil), v.Options...)
+		out[i].Membership = append([]source.Membership(nil), v.Membership...)
+	}
+	return out
+}
+
+// Refresh imports all sources before publishing either disk or memory state.
+func (m *Manager) Refresh(ctx context.Context) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	nodes, err := source.Import(ctx, m.inputs, m.opts)
+	if err != nil || len(nodes) == 0 {
+		return errState
+	}
+	data, err := json.Marshal(record{Version: 1, Identity: m.identity, Candidates: nodes})
+	if err != nil {
+		return errState
+	}
+	dir := filepath.Dir(m.path)
+	info, err := os.Stat(dir)
+	if err != nil || !info.IsDir() || info.Mode().Perm()&0077 != 0 {
+		return errState
+	}
+	f, err := os.CreateTemp(dir, ".source-state-*")
+	if err != nil {
+		return errState
+	}
+	name := f.Name()
+	defer os.Remove(name)
+	if err = f.Chmod(0600); err == nil {
+		_, err = f.Write(data)
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	closeErr := f.Close()
+	if err == nil {
+		err = closeErr
+	}
+	if err != nil || ctx.Err() != nil {
+		return errState
+	}
+	if os.Rename(name, m.path) != nil {
+		return errState
+	}
+	m.candidates = clone(nodes)
+	return nil
+}
+
+// Run refreshes on a timer until cancellation; individual failures retain state.
+func (m *Manager) Run(ctx context.Context, interval time.Duration) error {
+	if interval <= 0 {
+		return errState
+	}
+	_ = m.Refresh(ctx)
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+			_ = m.Refresh(ctx)
+		}
+	}
+}
+
+// InputsFromConfig reads each explicitly configured source file. A file containing
+// a single HTTPS URL is a subscription; all other content is imported inline.
+func InputsFromConfig(sources []config.Source) ([]source.Input, error) {
+	inputs := make([]source.Input, 0, len(sources))
+	for _, s := range sources {
+		f, err := os.Open(s.Path)
+		if err != nil {
+			return nil, errState
+		}
+		b, err := io.ReadAll(io.LimitReader(f, (1<<20)+1))
+		closeErr := f.Close()
+		if err != nil || closeErr != nil || len(b) > 1<<20 {
+			return nil, errState
+		}
+		value := strings.TrimSpace(string(b))
+		in := source.Input{Name: s.Name, Data: b}
+		if strings.HasPrefix(value, "https://") && !strings.ContainsAny(value, "\r\n") {
+			in.URL = value
+			in.Data = nil
+		}
+		inputs = append(inputs, in)
+	}
+	return inputs, nil
+}
+
+// PinPresent reports whether the exact pin still belongs to the source. Presence
+// alone never establishes eligibility; absence must block the pin.
+func (m *Manager) PinPresent(id, sourceName string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, c := range m.candidates {
+		if c.ID == id {
+			for _, member := range c.Membership {
+				if member.Source == sourceName {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func validCache(nodes []source.Candidate, inputs []source.Input) bool {
+	if len(nodes) == 0 {
+		return false
+	}
+	names := map[string]bool{}
+	for _, in := range inputs {
+		if in.Name == "" || names[in.Name] {
+			return false
+		}
+		names[in.Name] = true
+	}
+	seen := map[string]bool{}
+	for _, n := range nodes {
+		if seen[n.ID] || len(n.Membership) == 0 {
+			return false
+		}
+		seen[n.ID] = true
+		for _, member := range n.Membership {
+			if !names[member.Source] {
+				return false
+			}
+		}
+		payload := append([]byte(`{"outbounds":[`), n.Options...)
+		payload = append(payload, ']', '}')
+		validated, err := source.Import(context.Background(), []source.Input{{Name: "cache", Data: payload}}, source.Options{})
+		if err != nil || len(validated) != 1 || validated[0].ID != n.ID {
+			return false
+		}
+	}
+	return true
+}

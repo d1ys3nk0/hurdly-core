@@ -1,0 +1,169 @@
+package sourcestate
+
+import (
+	"context"
+	"crypto/x509"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/d1ys3nk0/hurdly/app/internal/source"
+)
+
+func TestImporterToPrivateStorage(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	inputs := []source.Input{{Name: "one", Data: []byte("socks://example.invalid:1080#first")}}
+	m, err := Open(filepath.Join(dir, "state"), inputs, source.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(m.Snapshot()) != 1 {
+		t.Fatal("missing candidate")
+	}
+	info, err := os.Stat(filepath.Join(dir, "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0600 {
+		t.Fatal("state is not private")
+	}
+	restarted, err := Open(filepath.Join(dir, "state"), inputs, source.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(restarted.Snapshot()) != 1 {
+		t.Fatal("cache not restored")
+	}
+}
+
+func TestRefreshFailuresAndPinRemoval(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	var body atomic.Value
+	body.Store("socks://first.invalid:1080")
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(body.Load().(string))) }))
+	defer server.Close()
+	roots := x509.NewCertPool()
+	roots.AddCert(server.Certificate())
+	inputs := []source.Input{{Name: "one", URL: server.URL}}
+	m, err := Open(filepath.Join(dir, "cache"), inputs, source.Options{Roots: roots})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	id := m.Snapshot()[0].ID
+	for _, bad := range []string{"", "invalid", "socks://valid.invalid:1080\ninvalid"} {
+		body.Store(bad)
+		if m.Refresh(context.Background()) == nil {
+			t.Fatal("invalid input accepted")
+		}
+		if !m.PinPresent(id, "one") {
+			t.Fatal("lost previous pin")
+		}
+	}
+	body.Store("socks://second.invalid:1080")
+	if err = m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if m.PinPresent(id, "one") {
+		t.Fatal("removed pin redirected")
+	}
+	changed, err := Open(filepath.Join(dir, "cache"), []source.Input{{Name: "one", URL: server.URL + "/other"}}, source.Options{Roots: roots})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(changed.Snapshot()) != 0 {
+		t.Fatal("cache reused for changed URL")
+	}
+}
+
+func TestConcurrentRefreshAndCancellation(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "cache")
+	in := []source.Input{{Name: "one", Data: []byte("socks://first.invalid:1080")}}
+	a, _ := Open(path, in, source.Options{})
+	b, _ := Open(path, in, source.Options{})
+	var wg sync.WaitGroup
+	for _, m := range []*Manager{a, b} {
+		wg.Add(1)
+		go func(m *Manager) {
+			defer wg.Done()
+			for i := 0; i < 5; i++ {
+				if err := m.Refresh(context.Background()); err != nil {
+					t.Error(err)
+				}
+			}
+		}(m)
+	}
+	wg.Wait()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if a.Refresh(ctx) == nil {
+		t.Fatal("cancelled refresh succeeded")
+	}
+	restored, err := Open(path, in, source.Options{})
+	if err != nil || len(restored.Snapshot()) != 1 {
+		t.Fatal("concurrent writes damaged cache")
+	}
+}
+
+func TestTimedRefresh(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	m, _ := Open(filepath.Join(dir, "cache"), []source.Input{{Name: "one", Data: []byte("socks://first.invalid:1080")}}, source.Options{})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- m.Run(ctx, time.Millisecond) }()
+	deadline := time.After(time.Second)
+	for len(m.Snapshot()) == 0 {
+		select {
+		case <-deadline:
+			cancel()
+			t.Fatal("scheduled refresh did not run")
+		default:
+			time.Sleep(time.Millisecond)
+		}
+	}
+	cancel()
+	<-done
+}
+
+func TestInterruptedTemporaryWriteIsIgnored(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "cache")
+	in := []source.Input{{Name: "one", Data: []byte("socks://first.invalid:1080")}}
+	m, _ := Open(path, in, source.Options{})
+	if err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".source-state-interrupted"), []byte("partial"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := Open(path, in, source.Options{})
+	if err != nil || len(restored.Snapshot()) != 1 {
+		t.Fatal("interrupted write damaged previous state")
+	}
+}
