@@ -6,7 +6,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -87,5 +89,40 @@ func TestReadStatusRejectsUnsafeFiles(t *testing.T) {
 				t.Fatalf("got %s", state)
 			}
 		})
+	}
+}
+
+func TestReadStatusRejectsLinksAndFIFOAndFuture(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "status")
+	future := watchdog.Snapshot{CompletedAt: time.Now().Add(time.Hour), Result: watchdog.Success}
+	if err := watchdog.WriteStatus(path, future); err != nil {
+		t.Fatal(err)
+	}
+	if _, state := watchdog.ReadStatus(path, time.Now(), time.Minute); state != watchdog.Stale {
+		t.Fatalf("future: %s", state)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(path, link); err == nil {
+		if _, state := watchdog.ReadStatus(link, time.Now(), time.Minute); state != watchdog.Absent {
+			t.Fatalf("link: %s", state)
+		}
+	}
+	if runtime.GOOS == "windows" {
+		return
+	}
+	fifo := filepath.Join(dir, "fifo")
+	if err := exec.Command("mkfifo", fifo).Run(); err != nil {
+		t.Skipf("mkfifo unavailable: %v", err)
+	}
+	done := make(chan watchdog.State, 1)
+	go func() { _, state := watchdog.ReadStatus(fifo, time.Now(), time.Minute); done <- state }()
+	select {
+	case state := <-done:
+		if state != watchdog.Absent {
+			t.Fatalf("fifo: %s", state)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("FIFO read blocked")
 	}
 }

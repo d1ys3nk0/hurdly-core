@@ -187,6 +187,10 @@ func TestWatchdogDetectsListenerFailureWhilePoolReady(t *testing.T) {
 	if code, out := run(front.Addr().String()); code != 0 {
 		t.Fatalf("initial transfer %d %s", code, out)
 	}
+	before, err := rt.Snapshot("p")
+	if err != nil {
+		t.Fatal(err)
+	}
 	broken.Store(true)
 	if code, out := run(front.Addr().String()); code != 1 || !strings.Contains(out, `"result":"failed"`) {
 		t.Fatalf("broken listener %d %s", code, out)
@@ -199,8 +203,11 @@ func TestWatchdogDetectsListenerFailureWhilePoolReady(t *testing.T) {
 	if state != watchdog.Stale {
 		t.Fatal(state)
 	}
+	if err := rt.Resurvey(context.Background(), "p"); err != nil {
+		t.Fatalf("resurvey: %v", err)
+	}
 	snap, err := rt.Snapshot("p")
-	if err != nil || !snap.Complete || snap.State != pool.Ready || len(snap.Active) == 0 {
+	if err != nil || !snap.Complete || snap.State != pool.Ready || snap.Generation <= before.Generation || len(snap.Active) == 0 {
 		t.Fatalf("pool no longer ready: %+v %v", snap, err)
 	}
 	if code, out := run(gateway); code != 0 {
