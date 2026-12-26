@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"os"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -146,6 +148,25 @@ func TestConcurrentHTTPFlows(t *testing.T) {
 	socksPort := port(t)
 	missing := port(t)
 	cfg := fmt.Sprintf(`{"log":{"disabled":true},"inbounds":[{"type":"http","tag":"http-in","listen":"127.0.0.1","listen_port":%d,"users":[{"username":"alice","password":"pw"},{"username":"bob","password":"pw"},{"username":"carol","password":"pw"}]},{"type":"socks","tag":"socks-in","listen":"127.0.0.1","listen_port":%d,"users":[{"username":"bob","password":"pw"}]}],"outbounds":[{"type":"proof","tag":"dispatch"},{"type":"http","tag":"exit-a","server":%q,"server_port":%s},{"type":"http","tag":"exit-b","server":%q,"server_port":%s},{"type":"http","tag":"exit-c","server":"127.0.0.1","server_port":%d}]}`, listen, socksPort, ah, ap, bh, bp, missing)
+	tunEnabled := os.Getenv("HURDLY_FLOWPROOF_TUN") == "1"
+	if tunEnabled {
+		if runtime.GOOS != "linux" {
+			t.Fatal("TUN fixture requires isolated Linux")
+		}
+		if _, err := os.Stat("/.dockerenv"); err != nil {
+			t.Fatal("TUN fixture requires a disposable Docker container")
+		}
+		interfaces, err := net.Interfaces()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, iface := range interfaces {
+			if iface.Flags&net.FlagLoopback == 0 {
+				t.Fatalf("TUN fixture requires --network none: found %s", iface.Name)
+			}
+		}
+		cfg = strings.Replace(cfg, `],"outbounds":`, `,{"type":"tun","tag":"tun-in","interface_name":"hurdlytest0","address":["172.30.0.1/30"],"auto_route":true,"route_address":["198.18.0.0/15"]}],"outbounds":`, 1)
+	}
 	events := make(chan event, 16)
 	registry := include.OutboundRegistry()
 	outbound.Register[struct{}](registry, "proof", func(ctx context.Context, _ adapter.Router, _ log.ContextLogger, tag string, _ struct{}) (adapter.Outbound, error) {
@@ -182,6 +203,22 @@ func TestConcurrentHTTPFlows(t *testing.T) {
 	if e1.metadata.User != "alice" || e2.metadata.User != "bob" || e1.exit != "exit-a" || e2.exit != "exit-b" {
 		t.Fatalf("wrong assignments: %+v %+v", e1, e2)
 	}
+	var tunConn net.Conn
+	if tunEnabled {
+		var err error
+		tunConn, err = net.DialTimeout("tcp", "198.18.0.1:443", 5*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tunConn.Close()
+		tunConn.SetDeadline(time.Now().Add(10 * time.Second))
+		tunEvent := next(t, events)
+		if tunEvent.metadata.Inbound != "tun-in" || tunEvent.metadata.Destination.String() != "198.18.0.1:443" || tunEvent.exit != "exit-a" {
+			t.Fatalf("TUN metadata: %+v", tunEvent)
+		}
+		exchange(t, tunConn, "a")
+		exchange(t, c2, "b")
+	}
 	// A SOCKS flow uses the same per-flow dispatcher while both HTTP streams live.
 	dialer, err := proxy.SOCKS5("tcp", fmt.Sprintf("127.0.0.1:%d", socksPort), &proxy.Auth{User: "bob", Password: "pw"}, &net.Dialer{Timeout: 3 * time.Second})
 	if err != nil {
@@ -199,9 +236,18 @@ func TestConcurrentHTTPFlows(t *testing.T) {
 	}
 	exchange(t, socks, "b")
 	exchange(t, c1, "a")
+	if tunEnabled {
+		exchange(t, tunConn, "a")
+	}
 	socks.Close()
 	if x := next(t, events); !x.closed || x.metadata.Inbound != "socks-in" {
 		t.Fatalf("SOCKS close: %+v", x)
+	}
+	if tunEnabled {
+		tunConn.Close()
+		if x := next(t, events); !x.closed || x.metadata.Inbound != "tun-in" {
+			t.Fatalf("TUN close: %+v", x)
+		}
 	}
 	// A failed upstream dial must still invoke the per-flow completion callback.
 	failed, err := net.DialTimeout("tcp", addr, 3*time.Second)
