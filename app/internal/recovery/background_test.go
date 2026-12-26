@@ -28,6 +28,7 @@ func (referenceOutbound) DialContext(context.Context, string, M.Socksaddr) (net.
 		r, e := http.ReadRequest(bufio.NewReader(b))
 		if e == nil {
 			r.Body.Close()
+			time.Sleep(30 * time.Millisecond)
 			fmt.Fprint(b, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx")
 		}
 	}()
@@ -49,6 +50,7 @@ func TestBackgroundConfirmsLossAndFreshlyReadmits(t *testing.T) {
 					return
 				}
 				req.Body.Close()
+				time.Sleep(30 * time.Millisecond)
 				status := "200 OK"
 				if fail.Load() {
 					status = "503 Unavailable"

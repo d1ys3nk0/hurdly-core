@@ -101,17 +101,69 @@ func recheck(ctx context.Context, p *pool.Pool, cfg pool.Config, bound []candida
 	}
 	result.AllFailed = allFailed
 	if ref.Enabled && allFailed {
-		refCtx, refCancel := context.WithTimeout(ctx, cfg.SurveyTimeout)
-		d, err := new(health.Monitor).Evaluate(refCtx, ref.Route, cfg.Profile, 0)
-		refErr := refCtx.Err()
-		refCancel()
-		if err == nil {
-			result.Reference = &d
+		confirmCtx, confirmCancel := context.WithTimeout(ctx, cfg.SurveyTimeout)
+		type refResult struct {
+			d   health.Decision
+			err error
 		}
-		if refErr != nil {
-			return result, refErr
+		refDone := make(chan refResult, 1)
+		go func() {
+			d, e := new(health.Monitor).Evaluate(confirmCtx, ref.Route, cfg.Profile, 0)
+			refDone <- refResult{d, e}
+		}()
+		type candidateConfirmation struct {
+			id  string
+			d   health.Decision
+			err error
+		}
+		jobs := make(chan candidateroute.Candidate)
+		results := make(chan candidateConfirmation, len(bound))
+		var wg sync.WaitGroup
+		monitor := new(health.Monitor)
+		for i := 0; i < cfg.Parallel; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for c := range jobs {
+					d, e := c.Evaluate(confirmCtx, cfg.Profile, monitor)
+					results <- candidateConfirmation{c.ID(), d, e}
+				}
+			}()
+		}
+		go func() {
+			defer close(jobs)
+			for _, c := range bound {
+				if skip[c.ID()] {
+					continue
+				}
+				select {
+				case jobs <- c:
+				case <-confirmCtx.Done():
+					return
+				}
+			}
+		}()
+		wg.Wait()
+		close(results)
+		rr := <-refDone
+		confirmed := make(map[string]health.Decision)
+		for v := range results {
+			if v.err == nil {
+				confirmed[v.id] = v.d
+			}
+		}
+		phaseErr := confirmCtx.Err()
+		confirmCancel()
+		result.AllFailed = false
+		if phaseErr != nil {
+			return result, phaseErr
+		}
+		if rr.err == nil {
+			result.Reference = &rr.d
+			result.AllFailed = len(confirmed) == attempted && confirmedByReference(confirmed, rr.d, cfg.Profile)
 		}
 	}
+
 	for _, m := range snap.Active {
 		d, ok := decisions[m.ID]
 		if !ok || !valid[m.ID] {
@@ -182,4 +234,17 @@ func overlap(a, b health.Measurement) bool {
 		return false
 	}
 	return a.At.Before(b.At.Add(b.Duration)) && b.At.Before(a.At.Add(a.Duration))
+}
+
+func confirmedByReference(candidates map[string]health.Decision, reference health.Decision, profile health.Profile) bool {
+	if !reference.Eligible || len(candidates) == 0 {
+		return false
+	}
+	peers := map[string]health.Decision{"reference": reference}
+	for _, d := range candidates {
+		if d.Eligible || !corroborated(d, peers, "candidate", profile) {
+			return false
+		}
+	}
+	return true
 }

@@ -31,6 +31,7 @@ func TestBackgroundSurveysInitiallyUnavailableCandidate(t *testing.T) {
 			return
 		}
 		req.Body.Close()
+		time.Sleep(30 * time.Millisecond)
 		status := "200 OK"
 		if fail.Load() {
 			status = "503 Unavailable"
@@ -92,6 +93,7 @@ func TestBackgroundRefillsRecoveredReserveAfterFullLoss(t *testing.T) {
 				return
 			}
 			req.Body.Close()
+			time.Sleep(30 * time.Millisecond)
 			status := "200 OK"
 			if failures[i].Load() {
 				status = "503 Unavailable"
