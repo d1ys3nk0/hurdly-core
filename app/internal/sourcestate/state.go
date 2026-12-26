@@ -141,6 +141,12 @@ func clone(c []source.Candidate) []source.Candidate {
 
 // Refresh imports all sources before publishing either disk or memory state.
 func (m *Manager) Refresh(ctx context.Context) error {
+	return m.RefreshPrepared(ctx, nil)
+}
+
+// RefreshPrepared validates prospective candidates before committing a snapshot.
+// The callback receives an isolated copy and must not call back into this manager.
+func (m *Manager) RefreshPrepared(ctx context.Context, prepare func([]source.Candidate) error) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed {
@@ -148,6 +154,12 @@ func (m *Manager) Refresh(ctx context.Context) error {
 	}
 	nodes, err := source.Import(ctx, m.inputs, m.opts)
 	if err != nil || len(nodes) == 0 {
+		return errState
+	}
+	if prepare != nil && prepare(clone(nodes)) != nil {
+		return errState
+	}
+	if ctx.Err() != nil {
 		return errState
 	}
 	data, err := json.Marshal(record{Version: 1, Identity: m.identity, Candidates: nodes})

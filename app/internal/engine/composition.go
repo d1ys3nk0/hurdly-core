@@ -44,6 +44,7 @@ type PortableRuntime struct {
 	registry         *selectorRegistry
 	config           *config.Config
 	statePath        string
+	sourceOptions    source.Options
 	generationMu     sync.Mutex
 	generationCancel context.CancelFunc
 	retirements      sync.WaitGroup
@@ -55,6 +56,10 @@ func StartPortableRuntime(ctx context.Context, c *config.Config, options Portabl
 }
 
 func startPortableRuntimeWithRecoveryInterval(ctx context.Context, c *config.Config, options PortableOptions, interval time.Duration) (*PortableRuntime, error) {
+	return startPortableRuntimeWithSourceOptions(ctx, c, options, interval, source.Options{})
+}
+
+func startPortableRuntimeWithSourceOptions(ctx context.Context, c *config.Config, options PortableOptions, interval time.Duration, sourceOpts source.Options) (*PortableRuntime, error) {
 	if interval < time.Second {
 		return nil, errors.New("invalid recovery interval")
 	}
@@ -67,7 +72,7 @@ func startPortableRuntimeWithRecoveryInterval(ctx context.Context, c *config.Con
 		return nil, err
 	}
 	runCtx, cancel := context.WithCancel(ctx)
-	r := &PortableRuntime{instance: instance, cancel: cancel, runtimeCtx: runCtx, recoveryInterval: interval, drainTimeout: 30 * time.Second, registry: registry, config: c, statePath: os.Getenv("HURDLY_SOURCE_STATE_FILE"), pools: map[string]*runtimePool{}}
+	r := &PortableRuntime{instance: instance, cancel: cancel, runtimeCtx: runCtx, recoveryInterval: interval, drainTimeout: 30 * time.Second, registry: registry, config: c, statePath: os.Getenv("HURDLY_SOURCE_STATE_FILE"), sourceOptions: sourceOpts, pools: map[string]*runtimePool{}}
 	for _, p := range c.Pools {
 		r.pools[p.Name] = &runtimePool{pool: new(pool.Pool)}
 	}
@@ -75,7 +80,7 @@ func startPortableRuntimeWithRecoveryInterval(ctx context.Context, c *config.Con
 	r.surveys.Add(1)
 	go func() {
 		defer r.surveys.Done()
-		r.prepare(runCtx, c, registry)
+		r.prepare(runCtx, c, registry, sourceOpts)
 		r.generationMu.Unlock()
 		if r.statePath != "" && runCtx.Err() == nil {
 			r.runSourceRefresh(runCtx)
@@ -84,7 +89,7 @@ func startPortableRuntimeWithRecoveryInterval(ctx context.Context, c *config.Con
 	return r, nil
 }
 
-func (r *PortableRuntime) prepare(ctx context.Context, c *config.Config, registry *selectorRegistry) {
+func (r *PortableRuntime) prepare(ctx context.Context, c *config.Config, registry *selectorRegistry, sourceOpts source.Options) {
 	// Bound concurrent imports; all pools share the resulting candidate batch.
 	if len(c.Sources) > 128 {
 		r.mu.Lock()
@@ -93,8 +98,7 @@ func (r *PortableRuntime) prepare(ctx context.Context, c *config.Config, registr
 		return
 	}
 	if path := r.statePath; path != "" {
-		nodes, failures := loadSourceSnapshot(ctx, c.Sources, path, source.Options{})
-		r.prepareCandidates(ctx, c, registry, nodes, failures)
+		r.prepareWithSourceState(ctx, c, registry, path, sourceOpts)
 		return
 	}
 	type result struct {

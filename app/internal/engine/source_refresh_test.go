@@ -20,6 +20,7 @@ import (
 	"github.com/d1ys3nk0/hurdly/app/internal/pool"
 	"github.com/d1ys3nk0/hurdly/app/internal/routing"
 	"github.com/d1ys3nk0/hurdly/app/internal/source"
+	"github.com/d1ys3nk0/hurdly/app/internal/sourcestate"
 )
 
 func TestSourceSnapshotRestoresAfterFetchFailure(t *testing.T) {
@@ -44,12 +45,12 @@ func TestSourceSnapshotRestoresAfterFetchFailure(t *testing.T) {
 	}
 	cfg := []config.Source{{Name: "one", Path: input}}
 	path := filepath.Join(dir, "state")
-	nodes, failures := loadSourceSnapshot(context.Background(), cfg, path, source.Options{Roots: roots})
+	nodes, failures := seedSourceSnapshot(context.Background(), cfg, path, source.Options{Roots: roots})
 	if failures != 0 || len(nodes) != 1 {
 		t.Fatalf("initial: %d nodes, %d failures", len(nodes), failures)
 	}
 	available = false
-	nodes, failures = loadSourceSnapshot(context.Background(), cfg, path, source.Options{Roots: roots})
+	nodes, failures = seedSourceSnapshot(context.Background(), cfg, path, source.Options{Roots: roots})
 	if failures != 1 || len(nodes) != 1 {
 		t.Fatalf("restart: %d nodes, %d failures", len(nodes), failures)
 	}
@@ -89,7 +90,7 @@ func TestRuntimeRequalifiesRestoredSnapshot(t *testing.T) {
 	}
 	sources := []config.Source{{Name: "s", Path: input}}
 	state := filepath.Join(dir, "state")
-	nodes, failures := loadSourceSnapshot(context.Background(), sources, state, source.Options{Roots: roots})
+	nodes, failures := seedSourceSnapshot(context.Background(), sources, state, source.Options{Roots: roots})
 	if failures != 0 || len(nodes) != 1 {
 		t.Fatalf("seed: %d nodes, %d failures", len(nodes), failures)
 	}
@@ -447,5 +448,279 @@ func TestRetirementDeadlineDoesNotWaitForRecovery(t *testing.T) {
 	case <-batchClosed:
 	default:
 		t.Fatal("batch was not closed")
+	}
+}
+
+func seedSourceSnapshot(ctx context.Context, configured []config.Source, path string, opts source.Options) ([]source.Candidate, int) {
+	inputs, err := sourcestate.InputsFromConfig(configured)
+	if err != nil {
+		return nil, len(configured)
+	}
+	manager, err := sourcestate.Open(path, inputs, opts)
+	if err != nil {
+		return nil, len(configured)
+	}
+	defer manager.Close()
+	failures := 0
+	if err := manager.Refresh(ctx); err != nil {
+		failures = len(configured)
+	}
+	return manager.Snapshot(), failures
+}
+
+func TestUnhealthyColdStartPreservesLastWorkingSnapshot(t *testing.T) {
+	good := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		c, b, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		fmt.Fprint(c, "HTTP/1.1 200 Connection Established\r\n\r\n")
+		req, err := http.ReadRequest(bufio.NewReader(b))
+		if err != nil {
+			return
+		}
+		req.Body.Close()
+		fmt.Fprint(c, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx")
+	}))
+	defer good.Close()
+	var bad atomic.Bool
+	subscription := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if bad.Load() {
+			fmt.Fprint(w, "http://127.0.0.1:1")
+		} else {
+			fmt.Fprint(w, good.URL)
+		}
+	}))
+	roots := x509.NewCertPool()
+	roots.AddCert(subscription.Certificate())
+	opts := source.Options{Roots: roots}
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "source")
+	state := filepath.Join(dir, "state")
+	if err := os.WriteFile(path, []byte(subscription.URL), 0600); err != nil {
+		t.Fatal(err)
+	}
+	sources := []config.Source{{Name: "s", Path: path}}
+	seeded, failures := seedSourceSnapshot(context.Background(), sources, state, opts)
+	if failures != 0 || len(seeded) != 1 {
+		t.Fatal("seed failed")
+	}
+	bad.Store(true)
+	t.Setenv("HURDLY_SOURCE_STATE_FILE", state)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := listener.Addr().String()
+	listener.Close()
+	cfg := &config.Config{Sources: sources, HealthProfiles: []config.HealthProfile{{Name: "h", Rounds: 1, Successes: 1, Targets: []config.HealthTarget{{URL: "http://example.test/", Bytes: 1}}}}, Pools: []config.Pool{{Name: "p", Sources: []string{"s"}, HealthProfile: "h"}}, Policies: []config.Policy{{Name: "r"}}, Listeners: []config.Listener{{Name: "l", Type: "http", Listen: addr, Pool: "p", Policy: "r", AllowedSources: []string{"127.0.0.0/8"}}}}
+	rt, err := startPortableRuntimeWithSourceOptions(context.Background(), cfg, PortableOptions{}, time.Minute, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		snap, _ := rt.Snapshot("p")
+		if snap.Complete {
+			if len(snap.Active) != 0 {
+				t.Fatal("unhealthy source admitted")
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("startup survey timed out")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := rt.Close(); err != nil {
+		t.Fatal(err)
+	}
+	subscription.Close()
+	inputs, err := sourcestate.InputsFromConfig(sources)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := sourcestate.Open(state, inputs, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	if err := m.Refresh(context.Background()); err == nil {
+		t.Fatal("offline fetch succeeded")
+	}
+	restored := m.Snapshot()
+	if len(restored) != 1 || restored[0].ID != seeded[0].ID {
+		t.Fatal("cold startup overwrote last working snapshot")
+	}
+}
+
+func TestStatefulStartupKeepsProgressivePoolReadiness(t *testing.T) {
+	gate, slowStarted := make(chan struct{}), make(chan struct{}, 1)
+	makeExit := func(slow bool) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			c, b, err := w.(http.Hijacker).Hijack()
+			if err != nil {
+				return
+			}
+			defer c.Close()
+			fmt.Fprint(c, "HTTP/1.1 200 Connection Established\r\n\r\n")
+			req, err := http.ReadRequest(bufio.NewReader(b))
+			if err != nil {
+				return
+			}
+			req.Body.Close()
+			if slow {
+				select {
+				case slowStarted <- struct{}{}:
+				default:
+				}
+				<-gate
+			}
+			fmt.Fprint(c, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx")
+		}))
+	}
+	fast, slow := makeExit(false), makeExit(true)
+	defer fast.Close()
+	defer slow.Close()
+	defer close(gate)
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HURDLY_SOURCE_STATE_FILE", filepath.Join(dir, "state"))
+	var sources []config.Source
+	for i, url := range []string{fast.URL, slow.URL} {
+		path := filepath.Join(dir, fmt.Sprint(i))
+		if err := os.WriteFile(path, []byte(url), 0600); err != nil {
+			t.Fatal(err)
+		}
+		sources = append(sources, config.Source{Name: fmt.Sprint(i), Path: path})
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := listener.Addr().String()
+	listener.Close()
+	cfg := &config.Config{Sources: sources, HealthProfiles: []config.HealthProfile{{Name: "h", Rounds: 1, Successes: 1, Targets: []config.HealthTarget{{URL: "http://example.test/", Bytes: 1, TimeoutMS: 5000}}}}, Pools: []config.Pool{{Name: "fast", Sources: []string{"0"}, HealthProfile: "h"}, {Name: "slow", Sources: []string{"1"}, HealthProfile: "h"}}, Policies: []config.Policy{{Name: "r"}}, Listeners: []config.Listener{{Name: "l", Type: "http", Listen: addr, Pool: "fast", Policy: "r", AllowedSources: []string{"127.0.0.0/8"}}}}
+	rt, err := StartPortableRuntime(context.Background(), cfg, PortableOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+	select {
+	case <-slowStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("slow survey did not start")
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		snap, _ := rt.Snapshot("fast")
+		if len(snap.Active) == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("fast pool blocked by slow pool")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	snap, _ := rt.Snapshot("slow")
+	if snap.Complete {
+		t.Fatal("slow pool completed before release")
+	}
+}
+
+func TestFailedLiveQualificationPreservesOfflineRestartSnapshot(t *testing.T) {
+	good := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		c, b, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		fmt.Fprint(c, "HTTP/1.1 200 Connection Established\r\n\r\n")
+		req, err := http.ReadRequest(bufio.NewReader(b))
+		if err != nil {
+			return
+		}
+		req.Body.Close()
+		fmt.Fprint(c, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx")
+	}))
+	defer good.Close()
+	var bad atomic.Bool
+	subscription := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if bad.Load() {
+			fmt.Fprint(w, "http://127.0.0.1:1")
+		} else {
+			fmt.Fprint(w, good.URL)
+		}
+	}))
+	roots := x509.NewCertPool()
+	roots.AddCert(subscription.Certificate())
+	opts := source.Options{Roots: roots}
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path, state := filepath.Join(dir, "source"), filepath.Join(dir, "state")
+	if err := os.WriteFile(path, []byte(subscription.URL), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HURDLY_SOURCE_STATE_FILE", state)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := listener.Addr().String()
+	listener.Close()
+	sources := []config.Source{{Name: "s", Path: path}}
+	cfg := &config.Config{Sources: sources, HealthProfiles: []config.HealthProfile{{Name: "h", Rounds: 1, Successes: 1, Targets: []config.HealthTarget{{URL: "http://example.test/", Bytes: 1}}}}, Pools: []config.Pool{{Name: "p", Sources: []string{"s"}, HealthProfile: "h"}}, Policies: []config.Policy{{Name: "r"}}, Listeners: []config.Listener{{Name: "l", Type: "http", Listen: addr, Pool: "p", Policy: "r", AllowedSources: []string{"127.0.0.0/8"}}}}
+	rt, err := startPortableRuntimeWithSourceOptions(context.Background(), cfg, PortableOptions{}, time.Minute, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	var before string
+	for {
+		snap, _ := rt.Snapshot("p")
+		if snap.Complete && len(snap.Active) == 1 {
+			before = snap.Active[0].ID
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("initial qualification")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	bad.Store(true)
+	if err := rt.RefreshSources(context.Background()); err == nil {
+		t.Fatal("unhealthy refresh succeeded")
+	}
+	snap, _ := rt.Snapshot("p")
+	if len(snap.Active) != 1 || snap.Active[0].ID != before {
+		t.Fatal("active generation changed")
+	}
+	if err := rt.Close(); err != nil {
+		t.Fatal(err)
+	}
+	subscription.Close()
+	inputs, err := sourcestate.InputsFromConfig(sources)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := sourcestate.Open(state, inputs, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	if err := m.Refresh(context.Background()); err == nil {
+		t.Fatal("offline fetch succeeded")
+	}
+	restored := m.Snapshot()
+	if len(restored) != 1 || restored[0].ID != before {
+		t.Fatal("last working snapshot lost")
 	}
 }

@@ -5,27 +5,57 @@ import (
 	"errors"
 	"time"
 
+	"github.com/d1ys3nk0/hurdly/app/internal/candidateroute"
 	"github.com/d1ys3nk0/hurdly/app/internal/config"
+	"github.com/d1ys3nk0/hurdly/app/internal/selection"
 	"github.com/d1ys3nk0/hurdly/app/internal/source"
 	"github.com/d1ys3nk0/hurdly/app/internal/sourcestate"
 )
 
-// loadSourceSnapshot returns unqualified candidates; the caller must survey them.
-func loadSourceSnapshot(ctx context.Context, configured []config.Source, path string, opts source.Options) ([]source.Candidate, int) {
-	inputs, err := sourcestate.InputsFromConfig(configured)
+// prepareWithSourceState admits candidates progressively, then commits the
+// exact fetched inventory only if every configured pool qualified.
+func (r *PortableRuntime) prepareWithSourceState(ctx context.Context, c *config.Config, registry *selectorRegistry, path string, opts source.Options) {
+	inputs, err := sourcestate.InputsFromConfig(c.Sources)
 	if err != nil {
-		return nil, len(configured)
+		r.mu.Lock()
+		r.sourceFailures = len(c.Sources)
+		r.mu.Unlock()
+		return
 	}
 	manager, err := sourcestate.Open(path, inputs, opts)
 	if err != nil {
-		return nil, len(configured)
+		r.mu.Lock()
+		r.sourceFailures = len(c.Sources)
+		r.mu.Unlock()
+		return
 	}
 	defer manager.Close()
-	failures := 0
-	if err := manager.Refresh(ctx); err != nil {
-		failures = len(configured)
+	attempted := false
+	err = manager.RefreshPrepared(ctx, func(nodes []source.Candidate) error {
+		attempted = true
+		r.prepareCandidates(ctx, c, registry, nodes, 0)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		r.mu.RLock()
+		defer r.mu.RUnlock()
+		for _, p := range r.pools {
+			if len(p.pool.Snapshot().Active) == 0 {
+				return errors.New("initial pool has no qualified members")
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		if !attempted {
+			r.mu.Lock()
+			r.sourceFailures = len(c.Sources)
+			r.mu.Unlock()
+		}
+		if !attempted && ctx.Err() == nil {
+			r.prepareCandidates(ctx, c, registry, manager.Snapshot(), len(c.Sources))
+		}
 	}
-	return manager.Snapshot(), failures
 }
 
 // runSourceRefresh periodically reconciles configured source inventory. The
@@ -64,23 +94,13 @@ func (r *PortableRuntime) RefreshSources(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	manager, err := sourcestate.Open(r.statePath, inputs, source.Options{})
+	manager, err := sourcestate.Open(r.statePath, inputs, r.sourceOptions)
 	if err != nil {
 		return err
 	}
-	err = manager.Refresh(operation)
-	nodes := manager.Snapshot()
-	closeErr := manager.Close()
-	if err != nil {
-		return err
-	}
-	if closeErr != nil {
-		return closeErr
-	}
-	batch, prepared, selectors, err := buildCandidateGeneration(operation, r.config, nodes)
-	if err != nil {
-		return err
-	}
+	var batch *candidateroute.Batch
+	var prepared map[string]*runtimePool
+	var selectors map[string]*selection.Selector
 	generationCtx, generationCancel := context.WithCancel(r.runtimeCtx)
 	published := false
 	defer func() {
@@ -89,16 +109,36 @@ func (r *PortableRuntime) RefreshSources(ctx context.Context) error {
 			for _, p := range prepared {
 				p.pool.CloseUDP()
 			}
-			_ = batch.Close()
+			if batch != nil {
+				_ = batch.Close()
+			}
 		}
 	}()
-	for _, p := range prepared {
-		if err = p.pool.SurveyWithUDPContext(operation, generationCtx, p.cfg, p.candidates); err != nil {
-			return err
+	err = manager.RefreshPrepared(operation, func(nodes []source.Candidate) error {
+		var prepareErr error
+		batch, prepared, selectors, prepareErr = buildCandidateGeneration(operation, r.config, nodes)
+		if prepareErr != nil {
+			return prepareErr
 		}
-		if len(p.pool.Snapshot().Active) == 0 {
-			return errors.New("replacement pool has no qualified members")
+		for _, p := range prepared {
+			if prepareErr = p.pool.SurveyWithUDPContext(operation, generationCtx, p.cfg, p.candidates); prepareErr != nil {
+				return prepareErr
+			}
+			if len(p.pool.Snapshot().Active) == 0 {
+				return errors.New("replacement pool has no qualified members")
+			}
 		}
+		return operation.Err()
+	})
+	closeErr := manager.Close()
+	if err != nil && !errors.Is(err, sourcestate.ErrDurability) {
+		return err
+	}
+	// Rename has already published the new snapshot on ErrDurability. Activate
+	// the prepared generation too, then report that durability is uncertain.
+	publicationErr := err
+	if publicationErr == nil {
+		publicationErr = closeErr
 	}
 	if operation.Err() != nil {
 		return operation.Err()
@@ -154,7 +194,7 @@ func (r *PortableRuntime) RefreshSources(ctx context.Context) error {
 			_ = oldGeneration.Retire(deadline)
 		}()
 	}
-	return nil
+	return publicationErr
 }
 
 // newCandidateFlowGeneration keeps route resources alive until cancelled
