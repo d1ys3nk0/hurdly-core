@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -254,6 +255,49 @@ func TestCLISelectAndResurvey(t *testing.T) {
 	response.Body.Close()
 	if e != nil || event.Snapshot == nil || event.Snapshot.Pools[0].Selected != snapshot.Servers[0].Name {
 		t.Fatalf("reconnect: %+v %v", event, e)
+	}
+
+	proxyURL, _ := url.Parse("http://" + proxy)
+	traffic := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL), DisableKeepAlives: true}, Timeout: 3 * time.Second}
+	responseData, e := traffic.Get("http://example.test/")
+	if e != nil {
+		t.Fatal(e)
+	}
+	data, e := io.ReadAll(responseData.Body)
+	responseData.Body.Close()
+	if e != nil || string(data) != "x" {
+		t.Fatalf("traffic %q %v", data, e)
+	}
+	diagnose := func(host string) management.Diagnostic {
+		body, _ := json.Marshal(management.DiagnosticRequest{Inbound: "l", Destination: host})
+		response, e := client.Do(context.Background(), "POST", "/v1/diagnose", strings.NewReader(string(body)))
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer response.Body.Close()
+		var result management.Diagnostic
+		if e = json.NewDecoder(response.Body).Decode(&result); e != nil {
+			t.Fatal(e)
+		}
+		return result
+	}
+	got := diagnose("EXAMPLE.TEST.")
+	if got.ObservedExit != snapshot.Servers[0].Name || got.Inbound != "l" || got.Reachability != "unknown" {
+		t.Fatalf("observation %+v", got)
+	}
+	if got = diagnose("other.test"); got.ObservedExit != "unknown" {
+		t.Fatalf("wrong destination %+v", got)
+	}
+	response, e = client.Do(context.Background(), "POST", "/v1/overrides", strings.NewReader(`{"policy":"r","rules":[]}`))
+	if e != nil {
+		t.Fatal(e)
+	}
+	response.Body.Close()
+	if response.StatusCode != 200 {
+		t.Fatal(response.StatusCode)
+	}
+	if got = diagnose("example.test"); got.ObservedExit != "unknown" {
+		t.Fatalf("stale observation %+v", got)
 	}
 	run("resurvey", "p")
 }
