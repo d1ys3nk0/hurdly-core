@@ -28,7 +28,7 @@ func (referenceOutbound) DialContext(context.Context, string, M.Socksaddr) (net.
 		r, e := http.ReadRequest(bufio.NewReader(b))
 		if e == nil {
 			r.Body.Close()
-			time.Sleep(30 * time.Millisecond)
+			time.Sleep(150 * time.Millisecond)
 			fmt.Fprint(b, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx")
 		}
 	}()
