@@ -1,0 +1,9 @@
+---
+
+# Source import boundary
+
+`internal/source.Import` accepts named inline payloads or HTTPS subscription URLs and returns candidates only after every input succeeds. Candidate options and source labels can contain secrets; callers must protect them and must not log them. IDs are SHA-256 digests of normalized outbound options, excluding labels and source names. Membership records retain every source and label. No persistence, refresh or activation occurs in this boundary; later stages must protect returned options and treat source identity and membership separately.
+
+The supported sing-box form is an object containing only an `outbounds` array. The supported outbound subset is SOCKS, HTTP, VLESS and Hysteria2 with server, port, authentication, and TLS enabled, server name, insecure, ALPN, uTLS fingerprint and VLESS Reality public key and short ID. The importer accepts SOCKS and HTTP links, VLESS TCP links with none, TLS or Reality security, and Hysteria2 links. Unsupported options fail the entire import. Chained outbounds, file paths, Xray-specific Reality options and other transports are not translated or silently dropped. Extend this subset only with explicit validation and engine compatibility tests.
+
+Each input and decoded payload is limited to 1 MiB, each list to 4,096 entries, and a call to 128 inputs. HTTPS requests have a shared 30-second deadline and at most four concurrent fetches. Redirects are limited to the original HTTPS authority, and response compression is rejected. System certificate roots are used by default; callers can supply a trusted CA pool. Errors are deliberately generic and do not include input values. This boundary does not yet read portable configuration paths; the refresh stage must connect those paths without treating untrusted nested file references as authority.
