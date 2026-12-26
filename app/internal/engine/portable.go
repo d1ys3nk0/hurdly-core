@@ -20,6 +20,7 @@ import (
 	"github.com/sagernet/sing-box/include"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing/common/buf"
 	singjson "github.com/sagernet/sing/common/json"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -36,6 +37,7 @@ type portableDispatcher struct {
 	pools        map[string]string
 	sources      map[string][]netip.Prefix
 	inboundPools map[string]string
+	udpEnabled   map[string]bool
 }
 
 func (d *portableDispatcher) DialContext(context.Context, string, M.Socksaddr) (net.Conn, error) {
@@ -111,6 +113,85 @@ func (d *portableDispatcher) NewConnection(ctx context.Context, conn net.Conn, m
 	d.connections.NewConnection(ctx, target, conn, m, close)
 }
 
+// destinationPacketConn binds an association to its first routed destination.
+// Subsequent destinations must establish a new association.
+type destinationPacketConn struct {
+	N.PacketConn
+	destination M.Socksaddr
+}
+
+func (c *destinationPacketConn) ReadPacket(b *buf.Buffer) (M.Socksaddr, error) {
+	for {
+		destination, err := c.PacketConn.ReadPacket(b)
+		if err != nil || destination == c.destination {
+			return destination, err
+		}
+		b.Reset()
+	}
+}
+
+func (d *portableDispatcher) NewPacketConnection(ctx context.Context, conn N.PacketConn, m adapter.InboundContext, close N.CloseHandlerFunc) {
+	if !d.udpEnabled[m.Inbound] {
+		_ = N.CloseOnHandshakeFailure(conn, close, errors.New("UDP disabled"))
+		return
+	}
+	for _, prefix := range d.sources[m.Inbound] {
+		if prefix.Contains(m.Source.Addr.Unmap()) {
+			goto allowed
+		}
+	}
+	if len(d.sources[m.Inbound]) > 0 {
+		_ = N.CloseOnHandshakeFailure(conn, close, errors.New("source denied"))
+		return
+	}
+allowed:
+	decision := d.router.Decide(m.Inbound, m.Destination.AddrString())
+	conn = &destinationPacketConn{PacketConn: conn, destination: m.Destination}
+	if decision.Action == "proxy" {
+		if decision.Pool != d.inboundPools[m.Inbound] || d.selectors == nil {
+			_ = N.CloseOnHandshakeFailure(conn, close, errors.New("route unavailable"))
+			return
+		}
+		d.selectors.mu.RLock()
+		selector := d.selectors.values[decision.Pool]
+		d.selectors.mu.RUnlock()
+		if selector == nil {
+			_ = N.CloseOnHandshakeFailure(conn, close, errors.New("route unavailable"))
+			return
+		}
+		candidate, release, err := selector.AcquireFlow(selection.Flow{Source: m.Source.Addr, Username: m.User, Destination: m.Destination.AddrString(), Port: m.Destination.Port, UDP: true})
+		if err != nil {
+			_ = N.CloseOnHandshakeFailure(conn, close, errors.New("route unavailable"))
+			return
+		}
+		stop := context.AfterFunc(ctx, func() { _ = conn.Close(); release() })
+		onClose := func(err error) {
+			stop()
+			release()
+			if close != nil {
+				close(err)
+			}
+		}
+		err = candidate.WithOutbound(func(target adapter.Outbound) { d.connections.NewPacketConnection(ctx, target, conn, m, onClose) })
+		if err != nil {
+			_ = N.CloseOnHandshakeFailure(conn, onClose, errors.New("route unavailable"))
+		} else if d.onSelected != nil {
+			d.onSelected(decision, candidate.ID())
+		}
+		return
+	}
+	if decision.Action != "direct" {
+		_ = N.CloseOnHandshakeFailure(conn, close, errors.New("route unavailable"))
+		return
+	}
+	target, ok := d.out.Outbound("hurdly-direct")
+	if !ok {
+		_ = N.CloseOnHandshakeFailure(conn, close, errors.New("route unavailable"))
+		return
+	}
+	d.connections.NewPacketConnection(ctx, target, conn, m, close)
+}
+
 // ValidatePortable checks settings required before activation without opening devices.
 func ValidatePortable(c *config.Config) error {
 	if _, err := routing.New(c); err != nil {
@@ -123,9 +204,6 @@ func ValidatePortable(c *config.Config) error {
 	}
 	seenTUN := false
 	for _, l := range c.Listeners {
-		if l.UDP {
-			return errors.New("UDP is not supported by portable runtime yet")
-		}
 		if l.Type == "tun" {
 			if seenTUN || l.Authentication || len(l.Users) > 0 || len(l.AllowedSources) > 0 || len(l.TUNAddress) == 0 || len(l.TUNRoutes) == 0 {
 				return errors.New("TUN requires one address and route configuration")
@@ -195,12 +273,11 @@ func startPortable(ctx context.Context, c *config.Config, poolExits map[string]j
 	inbounds := make([]any, 0, len(c.Listeners))
 	sources := map[string][]netip.Prefix{}
 	inboundPools := map[string]string{}
+	udpEnabled := map[string]bool{}
 	hasTUN := false
 	for _, l := range c.Listeners {
 		inboundPools[l.Name] = l.Pool
-		if l.UDP {
-			return nil, errors.New("UDP is not supported by portable runtime yet")
-		}
+		udpEnabled[l.Name] = l.UDP
 		if l.Type == "tun" {
 			if hasTUN || l.Authentication || len(l.Users) > 0 || len(l.AllowedSources) > 0 || len(l.TUNAddress) == 0 || len(l.TUNRoutes) == 0 {
 				return nil, errors.New("TUN requires one address and route configuration")
@@ -280,7 +357,7 @@ func startPortable(ctx context.Context, c *config.Config, poolExits map[string]j
 	}
 	registry := include.OutboundRegistry()
 	outbound.Register[struct{}](registry, "hurdly-dispatch", func(ctx context.Context, _ adapter.Router, _ log.ContextLogger, tag string, _ struct{}) (adapter.Outbound, error) {
-		return &portableDispatcher{Adapter: outbound.NewAdapter("hurdly-dispatch", tag, []string{N.NetworkTCP}, nil), router: decider, selectors: selectors, onSelected: options.OnSelected, out: service.FromContext[adapter.OutboundManager](ctx), connections: service.FromContext[adapter.ConnectionManager](ctx), pools: poolTags, sources: sources, inboundPools: inboundPools}, nil
+		return &portableDispatcher{Adapter: outbound.NewAdapter("hurdly-dispatch", tag, []string{N.NetworkTCP, N.NetworkUDP}, nil), router: decider, selectors: selectors, onSelected: options.OnSelected, out: service.FromContext[adapter.OutboundManager](ctx), connections: service.FromContext[adapter.ConnectionManager](ctx), pools: poolTags, sources: sources, inboundPools: inboundPools, udpEnabled: udpEnabled}, nil
 	})
 	ctx = box.Context(service.ExtendContext(ctx), include.InboundRegistry(), registry, include.EndpointRegistry(), include.DNSTransportRegistry(), include.ServiceRegistry(), include.CertificateProviderRegistry())
 	opts, err := singjson.UnmarshalExtendedContext[option.Options](ctx, data)

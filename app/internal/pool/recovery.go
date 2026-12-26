@@ -16,6 +16,11 @@ import (
 // binds that assessment to the snapshot from which it was made. A nil return
 // confirms removal; reserve promotion is best effort and visible in Snapshot.
 func (p *Pool) ReplaceLost(ctx context.Context, c Config, bound []candidateroute.Candidate, generation uint64, lost []string) error {
+	if c.Profile.UDP != nil {
+		udp := *c.Profile.UDP
+		c.Profile.UDP = &udp
+	}
+	c.Profile.Targets = append([]health.Target(nil), c.Profile.Targets...)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -64,8 +69,20 @@ func (p *Pool) ReplaceLost(ctx context.Context, c Config, bound []candidateroute
 	}
 	p.snapshot = Snapshot{Generation: generation + 1, State: state, Active: append([]Member(nil), active...), Reserve: append([]Member(nil), previous.Reserve...), Complete: previous.Complete}
 	p.running = true
+	epoch := p.udpEpoch
 	p.mu.Unlock()
-	defer func() { p.mu.Lock(); p.running = false; p.mu.Unlock() }()
+	parent := ctx
+	var promoted []candidateroute.Candidate
+	defer func() {
+		p.mu.Lock()
+		p.running = false
+		p.mu.Unlock()
+		if c.Profile.UDP != nil {
+			for _, candidate := range promoted {
+				p.launchUDP(parent, c, candidate, epoch)
+			}
+		}
+	}()
 	ctx, cancel := context.WithTimeout(ctx, c.SurveyTimeout)
 	defer cancel()
 	reserve := make([]Member, 0, len(previous.Reserve))
@@ -75,7 +92,9 @@ func (p *Pool) ReplaceLost(ctx context.Context, c Config, bound []candidateroute
 			reserve = append(reserve, m)
 			continue
 		}
-		d, err := lookup[m.ID].Evaluate(ctx, c.Profile, monitor)
+		profile := c.Profile
+		profile.UDP = nil
+		d, err := lookup[m.ID].Evaluate(ctx, profile, monitor)
 		if err != nil {
 			return nil // confirmed removal is already published
 		}
@@ -96,7 +115,8 @@ func (p *Pool) ReplaceLost(ctx context.Context, c Config, bound []candidateroute
 					median = durations[n/2-1] + (median-durations[n/2-1])/2
 				}
 				successes, attempts := probeCounts(d)
-				active = append(active, Member{ID: m.ID, Median: median, ProbeSuccesses: successes, ProbeAttempts: attempts})
+				active = append(active, Member{ID: m.ID, UDPAvailable: false, Median: median, ProbeSuccesses: successes, ProbeAttempts: attempts})
+				promoted = append(promoted, lookup[m.ID])
 				continue
 			}
 		}

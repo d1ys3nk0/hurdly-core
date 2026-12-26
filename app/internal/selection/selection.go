@@ -50,14 +50,14 @@ func New(mode string, p *pool.Pool, candidates []candidateroute.Candidate) (*Sel
 func (s *Selector) Select() (candidateroute.Candidate, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.selectLocked()
+	return s.selectLocked(false)
 }
 
-func (s *Selector) selectLocked() (candidateroute.Candidate, error) {
+func (s *Selector) selectLocked(udp bool) (candidateroute.Candidate, error) {
 	snapshot := s.pool.Snapshot()
 	active := snapshot.Active[:0]
 	for _, member := range snapshot.Active {
-		if candidate, ok := s.candidates[member.ID]; ok && s.pool.Eligible(candidate) {
+		if candidate, ok := s.candidates[member.ID]; ok && (!udp || member.UDPAvailable) && s.pool.Eligible(candidate) {
 			active = append(active, member)
 		}
 	}
@@ -67,7 +67,7 @@ func (s *Selector) selectLocked() (candidateroute.Candidate, error) {
 		return candidateroute.Candidate{}, err
 	}
 	c, ok := s.candidates[id]
-	if !ok || !s.pool.Eligible(c) {
+	if !ok || !s.pool.EligibleTransport(c, udp) {
 		return candidateroute.Candidate{}, ErrUnavailable
 	}
 	return c, nil
@@ -85,7 +85,7 @@ func (s *Selector) AcquireFlow(flow Flow) (candidateroute.Candidate, func(), err
 	if s.mode == "sticky" {
 		c, err = s.selectSticky(flow)
 	} else {
-		c, err = s.selectLocked()
+		c, err = s.selectLocked(flow.UDP)
 	}
 	if err != nil {
 		s.mu.Unlock()

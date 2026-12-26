@@ -33,6 +33,7 @@ func (p *Pool) PrepareActive(ctx context.Context, c candidateroute.Candidate) (*
 	generation := p.snapshot.Generation
 	profile := p.profile
 	profile.Targets = append([]health.Target(nil), profile.Targets...)
+	profile.UDP = nil
 	p.mu.RUnlock()
 	decision, err := c.Evaluate(ctx, profile, new(health.Monitor))
 	if err != nil {

@@ -13,6 +13,11 @@ import (
 
 // Readmit probes a known candidate afresh before adding it back to this pool.
 func (p *Pool) Readmit(ctx context.Context, c Config, candidate candidateroute.Candidate, generation uint64) error {
+	if c.Profile.UDP != nil {
+		udp := *c.Profile.UDP
+		c.Profile.UDP = &udp
+	}
+	c.Profile.Targets = append([]health.Target(nil), c.Profile.Targets...)
 	p.mu.Lock()
 	if p.running || generation == 0 || p.snapshot.Generation != generation || !reflect.DeepEqual(p.profile, c.Profile) || p.minimum != c.Minimum || p.activeLimit != c.ActiveLimit || c.SurveyTimeout <= 0 || !candidate.Open() || p.routes[candidate.ID()] != candidate.Route() {
 		p.mu.Unlock()
@@ -36,11 +41,23 @@ func (p *Pool) Readmit(ctx context.Context, c Config, candidate candidateroute.C
 		return errors.New("pool already full")
 	}
 	p.running = true
+	epoch := p.udpEpoch
 	p.mu.Unlock()
-	defer func() { p.mu.Lock(); p.running = false; p.mu.Unlock() }()
+	parent := ctx
+	admitted := false
+	defer func() {
+		p.mu.Lock()
+		p.running = false
+		p.mu.Unlock()
+		if admitted && c.Profile.UDP != nil {
+			p.launchUDP(parent, c, candidate, epoch)
+		}
+	}()
 	ctx, cancel := context.WithTimeout(ctx, c.SurveyTimeout)
 	defer cancel()
-	d, err := candidate.Evaluate(ctx, c.Profile, new(health.Monitor))
+	profile := c.Profile
+	profile.UDP = nil
+	d, err := candidate.Evaluate(ctx, profile, new(health.Monitor))
 	if err != nil {
 		return err
 	}
@@ -73,7 +90,7 @@ func (p *Pool) Readmit(ctx context.Context, c Config, candidate candidateroute.C
 		p.snapshot.Reserve = append(p.snapshot.Reserve[:reserveIndex], p.snapshot.Reserve[reserveIndex+1:]...)
 	}
 	successes, attempts := probeCounts(d)
-	m := Member{ID: candidate.ID(), Median: median, ProbeSuccesses: successes, ProbeAttempts: attempts}
+	m := Member{ID: candidate.ID(), UDPAvailable: d.UDPAvailable, Median: median, ProbeSuccesses: successes, ProbeAttempts: attempts}
 	if len(p.snapshot.Active) < c.ActiveLimit {
 		p.snapshot.Active = append(p.snapshot.Active, m)
 	} else {
@@ -85,5 +102,6 @@ func (p *Pool) Readmit(ctx context.Context, c Config, candidate candidateroute.C
 		p.snapshot.State = Degraded
 	}
 	p.snapshot.Generation++
+	admitted = true
 	return nil
 }

@@ -12,6 +12,7 @@ import (
 	"github.com/d1ys3nk0/hurdly/app/internal/candidateroute"
 	"github.com/d1ys3nk0/hurdly/app/internal/health"
 	"github.com/d1ys3nk0/hurdly/app/internal/source"
+	"github.com/sagernet/sing-box/adapter"
 )
 
 type State string
@@ -35,8 +36,9 @@ type Config struct {
 	PreviouslyHealthy              map[string]bool
 }
 type Member struct {
-	ID     string
-	Median time.Duration
+	ID           string
+	UDPAvailable bool
+	Median       time.Duration
 	// ProbeSuccesses and ProbeAttempts count all completed target rounds in the latest qualification.
 	ProbeSuccesses, ProbeAttempts int
 }
@@ -59,6 +61,12 @@ type Pool struct {
 	mu                   sync.RWMutex
 	snapshot             Snapshot
 	running              bool
+	udpEpoch             uint64
+	udpMu                sync.Mutex
+	udpWG                sync.WaitGroup
+	udpClosed            bool
+	udpNext              uint64
+	udpCancels           map[uint64]context.CancelFunc
 	routes               map[string]*health.Route
 	profile              health.Profile
 	minimum, activeLimit int
@@ -109,7 +117,26 @@ func (p *Pool) Survey(ctx context.Context, c Config, bound []candidateroute.Cand
 }
 
 // SurveyRound allows distinct pools to share fresh measurements in one wave.
+// SurveyWithUDPContext separates the bounded TCP survey operation from the
+// lifetime of asynchronous UDP qualification. Cancel udpCtx when the owning
+// runtime or candidate generation is retired.
+func (p *Pool) SurveyWithUDPContext(ctx, udpCtx context.Context, c Config, bound []candidateroute.Candidate) error {
+	if udpCtx == nil {
+		return errors.New("missing UDP context")
+	}
+	return p.surveyRound(ctx, udpCtx, c, bound, new(Round))
+}
+
 func (p *Pool) SurveyRound(ctx context.Context, c Config, bound []candidateroute.Candidate, round *Round) error {
+	return p.surveyRound(ctx, ctx, c, bound, round)
+}
+
+func (p *Pool) surveyRound(ctx, udpCtx context.Context, c Config, bound []candidateroute.Candidate, round *Round) error {
+	if c.Profile.UDP != nil {
+		udp := *c.Profile.UDP
+		c.Profile.UDP = &udp
+	}
+	c.Profile.Targets = append([]health.Target(nil), c.Profile.Targets...)
 	if round == nil {
 		return errors.New("missing round")
 	}
@@ -125,13 +152,33 @@ func (p *Pool) SurveyRound(ctx context.Context, c Config, bound []candidateroute
 		candidates[i] = Candidate{Source: source.Candidate{ID: b.ID()}, Route: b.Route(), PreviouslyHealthy: c.PreviouslyHealthy[b.ID()]}
 		lookup[b.Route()] = b
 	}
-	return p.survey(ctx, c, candidates, func(ctx context.Context, r *health.Route, profile health.Profile) (health.Decision, error) {
+	err := p.survey(ctx, c, candidates, func(ctx context.Context, r *health.Route, profile health.Profile) (health.Decision, error) {
+		profile.UDP = nil
 		return lookup[r].Evaluate(ctx, profile, &round.monitor)
 	})
+	if err != nil || c.Profile.UDP == nil {
+		return err
+	}
+	p.mu.RLock()
+	if p.running || !reflect.DeepEqual(p.profile, c.Profile) {
+		p.mu.RUnlock()
+		return nil
+	}
+	epoch := p.udpEpoch
+	p.mu.RUnlock()
+	for _, candidate := range bound {
+		candidate := candidate
+		p.launchUDP(udpCtx, c, candidate, epoch)
+	}
+	return nil
 }
 
 func (p *Pool) survey(ctx context.Context, c Config, candidates []Candidate, evaluate evaluator) error {
 	c.Profile.Targets = append([]health.Target(nil), c.Profile.Targets...)
+	if c.Profile.UDP != nil {
+		udp := *c.Profile.UDP
+		c.Profile.UDP = &udp
+	}
 	if c.Minimum < 1 || c.ActiveLimit < c.Minimum || c.Parallel < 1 || c.Parallel > 100 || c.SurveyTimeout <= 0 || evaluate == nil || health.ValidateProfile(c.Profile) != nil || len(candidates) > 4096 {
 		return errors.New("invalid pool configuration")
 	}
@@ -149,12 +196,14 @@ func (p *Pool) survey(ctx context.Context, c Config, candidates []Candidate, eva
 		return errors.New("survey already running")
 	}
 	p.running = true
+	p.udpEpoch++
 	old := append(append([]Member(nil), p.snapshot.Active...), p.snapshot.Reserve...)
 	retained := map[string]Member{}
 	if reflect.DeepEqual(p.profile, c.Profile) {
 		for _, m := range old {
 			for _, n := range candidates {
 				if m.ID == n.Source.ID && p.routes[m.ID] == n.Route {
+					m.UDPAvailable = false
 					retained[m.ID] = m
 				}
 			}
@@ -209,7 +258,7 @@ func (p *Pool) survey(ctx context.Context, c Config, candidates []Candidate, eva
 						median = a + (b-a)/2
 					}
 					successes, attempts := probeCounts(d)
-					results <- result{member: Member{ID: n.Source.ID, Median: median, ProbeSuccesses: successes, ProbeAttempts: attempts}, id: n.Source.ID, eligible: true}
+					results <- result{member: Member{ID: n.Source.ID, UDPAvailable: d.UDPAvailable, Median: median, ProbeSuccesses: successes, ProbeAttempts: attempts}, id: n.Source.ID, eligible: true}
 				} else {
 					results <- result{id: n.Source.ID}
 				}
@@ -300,4 +349,71 @@ func probeCounts(d health.Decision) (successes, attempts int) {
 		}
 	}
 	return
+}
+
+// qualifyUDP publishes separately from TCP admission; a stale result cannot
+// authorize a member in a newer survey or a different candidate generation.
+func (p *Pool) qualifyUDP(parent context.Context, c Config, candidate candidateroute.Candidate, epoch uint64) {
+	ctx, cancel := context.WithTimeout(parent, c.SurveyTimeout)
+	defer cancel()
+	successes := 0
+	err := candidate.WithOutbound(func(_ adapter.Outbound) {
+		for i := 0; i < c.Profile.Rounds && ctx.Err() == nil; i++ {
+			probe := c.Profile.UDP
+			if candidate.Route().UDP(ctx, probe.Address, []byte(probe.Request), []byte(probe.Expected), probe.Timeout) == nil {
+				successes++
+			}
+		}
+	})
+	if err != nil || ctx.Err() != nil || successes < c.Profile.Successes {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.running || p.udpEpoch != epoch || !reflect.DeepEqual(p.profile, c.Profile) || p.routes[candidate.ID()] != candidate.Route() || !candidate.Open() {
+		return
+	}
+	for _, members := range [][]Member{p.snapshot.Active, p.snapshot.Reserve} {
+		for i := range members {
+			if members[i].ID == candidate.ID() {
+				members[i].UDPAvailable = true
+				p.snapshot.Generation++
+				return
+			}
+		}
+	}
+}
+
+// CloseUDP prevents further probe registration, cancels and joins all probes.
+// Call before closing the candidate batch. It is safe to call more than once.
+func (p *Pool) CloseUDP() {
+	p.udpMu.Lock()
+	p.udpClosed = true
+	for _, cancel := range p.udpCancels {
+		cancel()
+	}
+	p.udpMu.Unlock()
+	p.udpWG.Wait()
+}
+
+func (p *Pool) launchUDP(parent context.Context, c Config, candidate candidateroute.Candidate, epoch uint64) {
+	p.udpMu.Lock()
+	if p.udpClosed {
+		p.udpMu.Unlock()
+		return
+	}
+	ctx, cancel := context.WithCancel(parent)
+	p.udpNext++
+	id := p.udpNext
+	if p.udpCancels == nil {
+		p.udpCancels = make(map[uint64]context.CancelFunc)
+	}
+	p.udpCancels[id] = cancel
+	p.udpWG.Add(1)
+	p.udpMu.Unlock()
+	go func() {
+		defer p.udpWG.Done()
+		defer func() { p.udpMu.Lock(); delete(p.udpCancels, id); p.udpMu.Unlock(); cancel() }()
+		p.qualifyUDP(ctx, c, candidate, epoch)
+	}()
 }

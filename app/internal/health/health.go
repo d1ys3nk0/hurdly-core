@@ -42,10 +42,15 @@ type Target struct {
 	Probe    Probe
 	Required bool
 }
+type UDPProbe struct {
+	Address, Request, Expected string
+	Timeout                    time.Duration
+}
 type Profile struct {
 	Name              string
 	Rounds, Successes int
 	Targets           []Target
+	UDP               *UDPProbe
 }
 type Measurement struct {
 	OK       bool
@@ -54,8 +59,9 @@ type Measurement struct {
 	Err      error
 }
 type Decision struct {
-	Eligible bool
-	Results  [][]Measurement
+	Eligible     bool
+	UDPAvailable bool
+	Results      [][]Measurement
 }
 
 // Assessment distinguishes a confirmed candidate-path failure from an
@@ -141,6 +147,18 @@ func (m *Monitor) Evaluate(ctx context.Context, route *Route, p Profile, freshne
 			d.Eligible = false
 		}
 	}
+	if p.UDP != nil && d.Eligible {
+		successes := 0
+		for i := 0; i < p.Rounds; i++ {
+			if err := route.UDP(ctx, p.UDP.Address, []byte(p.UDP.Request), []byte(p.UDP.Expected), p.UDP.Timeout); err == nil {
+				successes++
+			}
+			if err := ctx.Err(); err != nil {
+				return Decision{}, err
+			}
+		}
+		d.UDPAvailable = successes >= p.Successes
+	}
 	return d, nil
 }
 
@@ -148,6 +166,13 @@ func (m *Monitor) Evaluate(ctx context.Context, route *Route, p Profile, freshne
 func ValidateProfile(p Profile) error {
 	if p.Name == "" || p.Rounds < 1 || p.Rounds > 100 || len(p.Targets) > 100 || p.Successes < 1 || p.Successes > p.Rounds || len(p.Targets) == 0 {
 		return errors.New("invalid profile")
+	}
+	if p.UDP != nil {
+		host, port, err := net.SplitHostPort(p.UDP.Address)
+		number, portErr := strconv.Atoi(port)
+		if err != nil || host == "" || portErr != nil || number < 1 || number > 65535 || len(p.UDP.Request) == 0 || len(p.UDP.Request) > 1024 || len(p.UDP.Expected) == 0 || len(p.UDP.Expected) > 1024 || p.UDP.Timeout <= 0 || p.UDP.Timeout > 10*time.Minute {
+			return errors.New("invalid UDP probe")
+		}
 	}
 	for _, t := range p.Targets {
 		if err := validate(t.Probe); err != nil {

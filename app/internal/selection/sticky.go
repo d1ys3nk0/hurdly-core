@@ -15,6 +15,7 @@ type Flow struct {
 	Source                netip.Addr
 	Username, Destination string
 	Port                  uint16
+	UDP                   bool
 }
 type assignment struct {
 	id      string
@@ -78,6 +79,11 @@ func (s *Selector) selectSticky(f Flow) (candidateroute.Candidate, error) {
 	if key == "" {
 		return candidateroute.Candidate{}, ErrUnavailable
 	}
+	if f.UDP {
+		key = "udp|" + key
+	} else {
+		key = "tcp|" + key
+	}
 	now := time.Now()
 	for k, a := range st.entries {
 		if !now.Before(a.expires) {
@@ -88,7 +94,7 @@ func (s *Selector) selectSticky(f Flow) (candidateroute.Candidate, error) {
 	snapshot := s.pool.Snapshot()
 	eligible := make([]string, 0, len(snapshot.Active))
 	for _, m := range snapshot.Active {
-		if c, ok := s.candidates[m.ID]; ok && s.pool.Eligible(c) {
+		if c, ok := s.candidates[m.ID]; ok && (!f.UDP || m.UDPAvailable) && s.pool.Eligible(c) {
 			eligible = append(eligible, m.ID)
 		}
 	}
@@ -98,6 +104,9 @@ func (s *Selector) selectSticky(f Flow) (candidateroute.Candidate, error) {
 			if id == a.id {
 				a.expires = now.Add(st.ttl)
 				st.entries[key] = a
+				if !s.pool.EligibleTransport(s.candidates[id], f.UDP) {
+					return candidateroute.Candidate{}, ErrUnavailable
+				}
 				return s.candidates[id], nil
 			}
 		}
@@ -111,5 +120,8 @@ func (s *Selector) selectSticky(f Flow) (candidateroute.Candidate, error) {
 	id := eligible[s.next%uint64(len(eligible))]
 	s.next++
 	st.entries[key] = assignment{id: id, expires: now.Add(st.ttl)}
+	if !s.pool.EligibleTransport(s.candidates[id], f.UDP) {
+		return candidateroute.Candidate{}, ErrUnavailable
+	}
 	return s.candidates[id], nil
 }

@@ -24,10 +24,18 @@ type Source struct {
 	Path string `json:"path"`
 }
 type HealthProfile struct {
-	Name      string         `json:"name"`
-	Rounds    int            `json:"rounds"`
-	Successes int            `json:"successes"`
-	Targets   []HealthTarget `json:"targets,omitempty"`
+	Name      string          `json:"name"`
+	Rounds    int             `json:"rounds"`
+	Successes int             `json:"successes"`
+	Targets   []HealthTarget  `json:"targets,omitempty"`
+	UDP       *HealthUDPProbe `json:"udp,omitempty"`
+}
+
+type HealthUDPProbe struct {
+	Address   string `json:"address"`
+	Request   string `json:"request"`
+	Expected  string `json:"expected"`
+	TimeoutMS int    `json:"timeout_ms,omitempty"`
 }
 
 // HealthTarget describes one HTTP transfer. Omitted status, timeout and required
@@ -44,6 +52,13 @@ type HealthTarget struct {
 
 func (h HealthProfile) Profile() health.Profile {
 	p := health.Profile{Name: h.Name, Rounds: h.Rounds, Successes: h.Successes}
+	if h.UDP != nil {
+		timeout := h.UDP.TimeoutMS
+		if timeout == 0 {
+			timeout = 5000
+		}
+		p.UDP = &health.UDPProbe{Address: h.UDP.Address, Request: h.UDP.Request, Expected: h.UDP.Expected, Timeout: time.Duration(timeout) * time.Millisecond}
+	}
 	for _, t := range h.Targets {
 		status := t.Status
 		if status == 0 {
@@ -234,7 +249,10 @@ func (c *Config) validate() error {
 				return fmt.Errorf("health_profiles[%d]: invalid targets", i)
 			}
 		}
-		if len(h.Targets) > 0 {
+		if h.UDP != nil && (h.UDP.TimeoutMS < 0 || h.UDP.TimeoutMS > 600000) {
+			return fmt.Errorf("health_profiles[%d]: invalid UDP probe", i)
+		}
+		if len(h.Targets) > 0 || h.UDP != nil {
 			if err := health.ValidateProfile(h.Profile()); err != nil {
 				return fmt.Errorf("health_profiles[%d]: invalid targets", i)
 			}
