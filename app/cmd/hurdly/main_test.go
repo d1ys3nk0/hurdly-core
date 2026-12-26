@@ -1,9 +1,22 @@
 package main
 
 import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestVersionCommand(t *testing.T) {
@@ -15,4 +28,123 @@ func TestVersionCommand(t *testing.T) {
 	if strings.TrimSpace(string(out)) != "dev" {
 		t.Fatalf("version = %q, want dev", out)
 	}
+}
+
+func TestEmbeddedProxyLifecycle(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("child-process inspection requires pgrep")
+	}
+	binary := filepath.Join(t.TempDir(), "hurdly")
+	build := exec.Command("go", "build", "-tags", "with_quic,with_utls", "-o", binary, ".")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build: %v: %s", err, out)
+	}
+	destination := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "direct") }))
+	defer destination.Close()
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect {
+			http.Error(w, "expected CONNECT", 400)
+			return
+		}
+		conn, rw, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		fmt.Fprint(rw, "HTTP/1.1 200 Connection Established\r\n\r\n")
+		rw.Flush()
+		req, err := http.ReadRequest(rw.Reader)
+		if err != nil {
+			return
+		}
+		req.Body.Close()
+		fmt.Fprint(rw, "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nproxy-exit")
+		rw.Flush()
+	}))
+	defer upstream.Close()
+	direct, err := http.Get(destination.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(direct.Body)
+	direct.Body.Close()
+	if string(body) != "direct" {
+		t.Fatalf("direct: %q", body)
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := listener.Addr().(*net.TCPAddr).Port
+	listener.Close()
+	upstreamURL, _ := url.Parse(upstream.URL)
+	upstreamPort, _ := strconv.Atoi(upstreamURL.Port())
+	config := fmt.Sprintf(`{"log":{"disabled":true},"inbounds":[{"type":"http","listen":"127.0.0.1","listen_port":%d}],"outbounds":[{"type":"http","tag":"exit","server":"127.0.0.1","server_port":%d}],"route":{"final":"exit"}}`, port, upstreamPort)
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte(config), 0600); err != nil {
+		t.Fatal(err)
+	}
+	address := fmt.Sprintf("127.0.0.1:%d", port)
+	for i := 0; i < 2; i++ {
+		cmd := exec.Command(binary, "run", path)
+		cmd.Env = []string{"PATH="}
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		stopped := false
+		defer func() {
+			if !stopped {
+				cmd.Process.Kill()
+				cmd.Wait()
+			}
+		}()
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			conn, err := net.DialTimeout("tcp", address, 100*time.Millisecond)
+			if err == nil {
+				conn.Close()
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("listener unavailable: %v; %s", err, stderr.String())
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		child := exec.Command("/usr/bin/pgrep", "-P", strconv.Itoa(cmd.Process.Pid))
+		if out, err := child.Output(); err == nil || !isExitOne(err) {
+			t.Fatalf("child process inspection: %v %s", err, out)
+		}
+		proxyURL, _ := url.Parse("http://" + address)
+		client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}, Timeout: 5 * time.Second}
+		resp, err := client.Get(destination.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil || string(body) != "proxy-exit" {
+			t.Fatalf("proxy response: %q %v", body, err)
+		}
+		if err := cmd.Process.Signal(os.Interrupt); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- cmd.Wait() }()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("shutdown: %v: %s", err, stderr.String())
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("shutdown timed out")
+		}
+		stopped = true
+	}
+}
+
+func isExitOne(err error) bool {
+	var exit *exec.ExitError
+	return errors.As(err, &exit) && exit.ExitCode() == 1
 }
