@@ -695,6 +695,15 @@ func TestFailedLiveQualificationPreservesOfflineRestartSnapshot(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := rt.RefreshSources(cancelled); err == nil {
+		t.Fatal("cancelled refresh succeeded")
+	}
+	snapshot, _ := rt.Snapshot("p")
+	if len(snapshot.Active) != 1 || snapshot.Active[0].ID != before {
+		t.Fatal("cancelled refresh changed active generation")
+	}
 	bad.Store(true)
 	if err := rt.RefreshSources(context.Background()); err == nil {
 		t.Fatal("unhealthy refresh succeeded")

@@ -114,6 +114,8 @@ func (r *PortableRuntime) RefreshSources(ctx context.Context) error {
 			}
 		}
 	}()
+	locked := false
+	var oldGeneration *flowGeneration
 	err = manager.RefreshPrepared(operation, func(nodes []source.Candidate) error {
 		var prepareErr error
 		batch, prepared, selectors, prepareErr = buildCandidateGeneration(operation, r.config, nodes)
@@ -128,10 +130,30 @@ func (r *PortableRuntime) RefreshSources(ctx context.Context) error {
 				return errors.New("replacement pool has no qualified members")
 			}
 		}
-		return operation.Err()
+		r.mu.Lock()
+		r.registry.mu.Lock()
+		locked = true
+		if r.closing || operation.Err() != nil {
+			return errors.New("source refresh unavailable")
+		}
+		oldGeneration = r.registry.generation
+		for name, selector := range selectors {
+			if oldGeneration == nil {
+				continue
+			}
+			old := r.registry.values[name]
+			if old == nil || selector.InheritState(old) != nil {
+				return errors.New("selection state incompatible")
+			}
+		}
+		return nil
 	})
 	closeErr := manager.Close()
 	if err != nil && !errors.Is(err, sourcestate.ErrDurability) {
+		if locked {
+			r.registry.mu.Unlock()
+			r.mu.Unlock()
+		}
 		return err
 	}
 	// Rename has already published the new snapshot on ErrDurability. Activate
@@ -140,28 +162,7 @@ func (r *PortableRuntime) RefreshSources(ctx context.Context) error {
 	if publicationErr == nil {
 		publicationErr = closeErr
 	}
-	if operation.Err() != nil {
-		return operation.Err()
-	}
 	next := newCandidateFlowGeneration(batch.Close, prepared)
-	r.mu.Lock()
-	if r.closing {
-		r.mu.Unlock()
-		return errors.New("source refresh unavailable")
-	}
-	r.registry.mu.Lock()
-	oldGeneration := r.registry.generation
-	for name, selector := range selectors {
-		if oldGeneration == nil {
-			continue
-		}
-		old := r.registry.values[name]
-		if old == nil || selector.InheritState(old) != nil {
-			r.registry.mu.Unlock()
-			r.mu.Unlock()
-			return errors.New("selection state incompatible")
-		}
-	}
 	oldCancel := r.generationCancel
 	var retirementDeadline time.Time
 	if oldGeneration != nil {
