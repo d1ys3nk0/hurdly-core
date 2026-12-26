@@ -109,7 +109,7 @@ func TestImportedCandidateUsesFreshHealthMeasurements(t *testing.T) {
 	}
 	pool := new(Pool)
 	cfg := Config{Minimum: 1, ActiveLimit: 1, Parallel: 1, SurveyTimeout: time.Second, Profile: p}
-	if err = pool.Survey(context.Background(), cfg, []Candidate{{Source: nodes[0], Route: route}}, monitor); err != nil {
+	if err = pool.survey(context.Background(), cfg, []Candidate{{Source: nodes[0], Route: route}}, freshEvaluator(monitor)); err != nil {
 		t.Fatal(err)
 	}
 	if out.calls.Load() != 4 || pool.Snapshot().State != Ready || pool.Snapshot().Active[0].ID != nodes[0].ID {
@@ -172,7 +172,7 @@ func TestMinimumSuccessesAndPriority(t *testing.T) {
 	p.Successes = 2
 	cfg := Config{Minimum: 1, ActiveLimit: 1, Parallel: 1, SurveyTimeout: time.Second, Profile: p}
 	pool := new(Pool)
-	if err = pool.Survey(context.Background(), cfg, []Candidate{{Source: source.Candidate{ID: "a"}, Route: route}}, new(health.Monitor)); err != nil {
+	if err = pool.survey(context.Background(), cfg, []Candidate{{Source: source.Candidate{ID: "a"}, Route: route}}, freshEvaluator(new(health.Monitor))); err != nil {
 		t.Fatal(err)
 	}
 	if s := pool.Snapshot(); s.State != Degraded || len(s.Active) != 0 || out.calls.Load() != 3 {
@@ -308,7 +308,7 @@ func TestRealHealthMultiRoundMedianRanking(t *testing.T) {
 	cfg := Config{Minimum: 1, ActiveLimit: 1, Parallel: 2, SurveyTimeout: 2 * time.Second, Profile: pr}
 	p := new(Pool)
 	nodes := []Candidate{{Source: source.Candidate{ID: "a"}, Route: ra}, {Source: source.Candidate{ID: "b"}, Route: rb}}
-	if err := p.Survey(context.Background(), cfg, nodes, new(health.Monitor)); err != nil {
+	if err := p.survey(context.Background(), cfg, nodes, freshEvaluator(new(health.Monitor))); err != nil {
 		t.Fatal(err)
 	}
 	s := p.Snapshot()

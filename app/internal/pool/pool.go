@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/d1ys3nk0/hurdly/app/internal/candidateroute"
 	"github.com/d1ys3nk0/hurdly/app/internal/health"
 	"github.com/d1ys3nk0/hurdly/app/internal/source"
 )
@@ -73,7 +74,11 @@ func (p *Pool) publish(s Snapshot) { p.mu.Lock(); p.snapshot = s; p.mu.Unlock() 
 
 // Survey is synchronous; callers may run different pools concurrently. Each invocation
 // retains still-present, previously qualified members during a repeat survey.
-func (p *Pool) Survey(ctx context.Context, c Config, candidates []Candidate, monitor *health.Monitor) error {
+func (p *Pool) Survey(ctx context.Context, c Config, bound []candidateroute.Candidate, monitor *health.Monitor) error {
+	candidates := make([]Candidate, len(bound))
+	for i, b := range bound {
+		candidates[i] = Candidate{Source: source.Candidate{ID: b.ID()}, Route: b.Route()}
+	}
 	if monitor == nil {
 		return errors.New("missing health monitor")
 	}
