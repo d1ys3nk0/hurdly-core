@@ -36,6 +36,7 @@ func TestRecheckDistinguishesPartialAndSharedFailure(t *testing.T) {
 						return
 					}
 					req.Body.Close()
+					time.Sleep(30 * time.Millisecond)
 					status := "200 OK"
 					if failures[i].Load() {
 						status = "503 Unavailable"

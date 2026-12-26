@@ -162,7 +162,7 @@ func corroborated(d health.Decision, all map[string]health.Decision, id string, 
 				continue
 			}
 			for other, peer := range all {
-				if other != id && i < len(peer.Results) && round < len(peer.Results[i]) && health.Compare(v, peer.Results[i][round]) == health.CandidatePathFailed {
+				if other != id && i < len(peer.Results) && round < len(peer.Results[i]) && overlap(v, peer.Results[i][round]) && health.Compare(v, peer.Results[i][round]) == health.CandidatePathFailed {
 					comparable++
 					break
 				}
@@ -173,4 +173,13 @@ func corroborated(d health.Decision, all map[string]health.Decision, id string, 
 		}
 	}
 	return failed
+}
+
+// overlap requires observed, positive probe windows from the same target and round.
+// A later success alone cannot distinguish node loss from provider recovery.
+func overlap(a, b health.Measurement) bool {
+	if a.At.IsZero() || b.At.IsZero() || a.Duration <= 0 || b.Duration <= 0 {
+		return false
+	}
+	return a.At.Before(b.At.Add(b.Duration)) && b.At.Before(a.At.Add(a.Duration))
 }

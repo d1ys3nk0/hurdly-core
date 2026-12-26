@@ -42,6 +42,7 @@ func TestPortableStreamsSurvivePartialRecovery(t *testing.T) {
 				status := "200 OK"
 				body := fmt.Sprint(i)
 				if req.URL.Path == "/health" {
+					time.Sleep(30 * time.Millisecond)
 					body = "x"
 					if fail[i].Load() {
 						status = "503 Unavailable"
