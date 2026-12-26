@@ -12,7 +12,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
-	"sync/atomic"
+
 	"time"
 
 	"github.com/d1ys3nk0/hurdly/app/internal/config"
@@ -29,12 +29,12 @@ type managedRuntime struct {
 	path    string
 	mu      sync.Mutex
 	cfg     *config.Config
-	router  atomic.Pointer[routing.Router]
+	router  *routing.Dispatcher
 	hub     *management.Hub
 }
 
 func (m *managedRuntime) Decide(inbound, destination string) routing.Decision {
-	return m.router.Load().Decide(inbound, destination)
+	return m.router.Decide(inbound, destination)
 }
 func (m *managedRuntime) Snapshot(context.Context) (management.Snapshot, error) {
 	m.mu.Lock()
@@ -84,16 +84,21 @@ func (m *managedRuntime) Diagnose(_ context.Context, r management.DiagnosticRequ
 	d := m.Decide(r.Inbound, r.Destination)
 	return management.Diagnostic{Route: d.Action, Reason: d.Rule, ObservedExit: "unknown"}, nil
 }
+func (m *managedRuntime) UpdateOverrides(_ context.Context, update management.OverrideUpdate) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.router.Update(update.Policy, update.Rules); err != nil {
+		return err
+	}
+	m.hub.Publish()
+	return nil
+}
 func (m *managedRuntime) Reload(context.Context) error {
 	next, err := config.Load(m.path)
 	if err != nil {
 		return err
 	}
 	if err = engine.ValidatePortable(next); err != nil {
-		return err
-	}
-	router, err := routing.New(next)
-	if err != nil {
 		return err
 	}
 	m.mu.Lock()
@@ -104,8 +109,10 @@ func (m *managedRuntime) Reload(context.Context) error {
 	if !reflect.DeepEqual(oldCopy, newCopy) {
 		return errors.New("reload supports policy changes only")
 	}
+	if err := m.router.Reload(next); err != nil {
+		return err
+	}
 	m.cfg = next
-	m.router.Store(router)
 	m.hub.Publish()
 	return nil
 }
@@ -169,14 +176,13 @@ func startManaged(ctx context.Context, path string, c *config.Config) (*engine.P
 	if err != nil {
 		return nil, nil, err
 	}
-	router, err := routing.New(c)
+	router, err := routing.NewDispatcher(c, os.Getenv("HURDLY_OVERRIDES_FILE"))
 	if err != nil {
 		listener.Close()
 		return nil, nil, err
 	}
 	hub, _ := management.NewHub(16, 16)
-	m := &managedRuntime{cfg: c, path: path, hub: hub}
-	m.router.Store(router)
+	m := &managedRuntime{cfg: c, path: path, hub: hub, router: router}
 	runtime, err := engine.StartPortableRuntime(ctx, c, engine.PortableOptions{Decider: m, OnSelected: func(routing.Decision, string) { hub.Publish() }})
 	if err != nil {
 		listener.Close()

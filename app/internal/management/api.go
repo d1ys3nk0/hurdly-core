@@ -15,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/d1ys3nk0/hurdly/app/internal/config"
 )
 
 var ErrUnavailable = errors.New("operation unavailable")
@@ -46,6 +48,11 @@ type Selection struct {
 	Pool   string `json:"pool"`
 	Server string `json:"server"`
 }
+type OverrideUpdate struct {
+	Policy string        `json:"policy"`
+	Rules  []config.Rule `json:"rules"`
+}
+
 type DiagnosticRequest struct {
 	Inbound     string `json:"inbound"`
 	Destination string `json:"destination"`
@@ -162,6 +169,20 @@ func HandlerWithEvents(token, eventsToken string, backend Backend, hub *Hub) (ht
 		}
 		result, e := backend.Diagnose(r.Context(), v)
 		respond(w, result, e)
+	})
+	mux.HandleFunc("POST /v1/overrides", func(w http.ResponseWriter, r *http.Request) {
+		var v OverrideUpdate
+		if !decode(w, r, &v) {
+			return
+		}
+		b, ok := backend.(interface {
+			UpdateOverrides(context.Context, OverrideUpdate) error
+		})
+		if !ok {
+			respond(w, nil, ErrUnavailable)
+			return
+		}
+		respond(w, nil, b.UpdateOverrides(r.Context(), v))
 	})
 	mux.HandleFunc("POST /v1/reload", func(w http.ResponseWriter, r *http.Request) { respond(w, nil, backend.Reload(r.Context())) })
 	mux.HandleFunc("GET /v1/events", func(w http.ResponseWriter, r *http.Request) {

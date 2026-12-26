@@ -26,7 +26,7 @@ type Dispatcher struct {
 
 // NewDispatcher restores a previously persisted override set, if present.
 func NewDispatcher(c *config.Config, statePath string) (*Dispatcher, error) {
-	if c == nil || statePath == "" {
+	if c == nil {
 		return nil, errors.New("configuration and state path required")
 	}
 	raw, err := json.Marshal(c)
@@ -37,7 +37,12 @@ func NewDispatcher(c *config.Config, statePath string) (*Dispatcher, error) {
 	if err = json.Unmarshal(raw, &d.base); err != nil {
 		return nil, err
 	}
-	data, err := os.ReadFile(statePath)
+	var data []byte
+	if statePath != "" {
+		data, err = os.ReadFile(statePath)
+	} else {
+		err = os.ErrNotExist
+	}
 	if err == nil {
 		if len(data) > 1<<20 {
 			return nil, errors.New("routing state too large")
@@ -118,8 +123,10 @@ func (d *Dispatcher) Update(policy string, rules []config.Rule) error {
 	if len(data) > 1<<20 {
 		return errors.New("routing state too large")
 	}
-	if err := writeState(d.path, data); err != nil {
-		return err
+	if d.path != "" {
+		if err := writeState(d.path, data); err != nil {
+			return err
+		}
 	}
 	d.overrides = next
 	d.current.Store(snapshot)
@@ -146,4 +153,27 @@ func writeState(path string, data []byte) error {
 		return err
 	}
 	return os.Rename(name, path)
+}
+
+// Reload validates a new policy configuration while retaining the override layer.
+func (d *Dispatcher) Reload(c *config.Config) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	raw, err := json.Marshal(c)
+	if err != nil {
+		return err
+	}
+	var next config.Config
+	if err = json.Unmarshal(raw, &next); err != nil {
+		return err
+	}
+	old := d.base
+	d.base = next
+	snapshot, err := d.compile(d.overrides)
+	if err != nil {
+		d.base = old
+		return err
+	}
+	d.current.Store(snapshot)
+	return nil
 }
