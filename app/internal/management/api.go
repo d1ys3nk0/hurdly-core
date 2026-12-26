@@ -76,7 +76,7 @@ type Event struct {
 type Hub struct {
 	mu            sync.Mutex
 	sequence      uint64
-	subscribers   map[chan Event]struct{}
+	subscribers   map[chan Event]bool
 	limit, buffer int
 }
 
@@ -84,19 +84,22 @@ func NewHub(limit, buffer int) (*Hub, error) {
 	if limit < 1 || buffer < 1 {
 		return nil, errors.New("subscriber limits must be positive")
 	}
-	return &Hub{subscribers: make(map[chan Event]struct{}), limit: limit, buffer: buffer}, nil
+	return &Hub{subscribers: make(map[chan Event]bool), limit: limit, buffer: buffer}, nil
 }
 func (h *Hub) Publish() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.sequence++
 	event := Event{Sequence: h.sequence, Type: "update"}
-	for ch := range h.subscribers {
+	for ch, active := range h.subscribers {
+		if !active {
+			continue
+		}
 		select {
 		case ch <- event:
 		default:
 			close(ch)
-			delete(h.subscribers, ch)
+			h.subscribers[ch] = false
 		}
 	}
 }
@@ -107,15 +110,17 @@ func (h *Hub) subscribe() (chan Event, uint64, bool) {
 		return nil, 0, false
 	}
 	ch := make(chan Event, h.buffer)
-	h.subscribers[ch] = struct{}{}
+	h.subscribers[ch] = true
 	return ch, h.sequence, true
 }
 func (h *Hub) unsubscribe(ch chan Event) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if _, ok := h.subscribers[ch]; ok {
+	if active, ok := h.subscribers[ch]; ok {
 		delete(h.subscribers, ch)
-		close(ch)
+		if active {
+			close(ch)
+		}
 	}
 }
 
@@ -165,10 +170,14 @@ func Handler(token string, backend Backend, hub *Hub) (http.Handler, error) {
 		}
 		w.Header().Set("Content-Type", "application/x-ndjson")
 		enc := json.NewEncoder(w)
+		controller := http.NewResponseController(w)
+		if controller.SetWriteDeadline(time.Now().Add(5*time.Second)) != nil {
+			return
+		}
 		if enc.Encode(Event{Sequence: seq, Type: "snapshot", Snapshot: &s}) != nil {
 			return
 		}
-		if http.NewResponseController(w).Flush() != nil {
+		if controller.Flush() != nil {
 			return
 		}
 		for {
@@ -179,10 +188,13 @@ func Handler(token string, backend Backend, hub *Hub) (http.Handler, error) {
 				if !ok {
 					return
 				}
+				if controller.SetWriteDeadline(time.Now().Add(5*time.Second)) != nil {
+					return
+				}
 				if enc.Encode(event) != nil {
 					return
 				}
-				if http.NewResponseController(w).Flush() != nil {
+				if controller.Flush() != nil {
 					return
 				}
 			}

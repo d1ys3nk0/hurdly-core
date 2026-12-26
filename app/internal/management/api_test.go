@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -146,5 +147,57 @@ func TestLimitsAndUnavailable(t *testing.T) {
 	}
 	if err := (management.Hook{Executable: "/bin/true", Timeout: 2 * time.Minute}).Run(context.Background()); err == nil {
 		t.Fatal("unbounded hook accepted")
+	}
+}
+
+type blockedWriter struct {
+	header   http.Header
+	started  chan struct{}
+	deadline time.Time
+}
+
+func (w *blockedWriter) Header() http.Header                       { return w.header }
+func (w *blockedWriter) WriteHeader(int)                           {}
+func (w *blockedWriter) SetWriteDeadline(deadline time.Time) error { w.deadline = deadline; return nil }
+func (w *blockedWriter) Write([]byte) (int, error) {
+	close(w.started)
+	time.Sleep(time.Until(w.deadline))
+	return 0, errors.New("write deadline")
+}
+func (w *blockedWriter) Flush() {}
+func TestSlowSubscriberRetainsSlotUntilHandlerExits(t *testing.T) {
+	hub, _ := management.NewHub(1, 1)
+	handler, _ := management.Handler("token", backend{}, hub)
+	w := &blockedWriter{header: make(http.Header), started: make(chan struct{})}
+	request := httptest.NewRequest("GET", "http://127.0.0.1/v1/events", nil)
+	request.Header.Set("Authorization", "Bearer token")
+	done := make(chan struct{})
+	go func() { handler.ServeHTTP(w, request); close(done) }()
+	<-w.started
+	hub.Publish()
+	hub.Publish()
+	check := func() int {
+		r := httptest.NewRequest("GET", "http://127.0.0.1/v1/events", nil)
+		r.Header.Set("Authorization", "Bearer token")
+		out := httptest.NewRecorder()
+		handler.ServeHTTP(out, r)
+		return out.Code
+	}
+	if code := check(); code != http.StatusServiceUnavailable {
+		t.Fatalf("slot released early: %d", code)
+	}
+	select {
+	case <-done:
+	case <-time.After(7 * time.Second):
+		t.Fatal("blocked write did not expire")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	r := httptest.NewRequest("GET", "http://127.0.0.1/v1/events", nil).WithContext(ctx)
+	r.Header.Set("Authorization", "Bearer token")
+	out := httptest.NewRecorder()
+	handler.ServeHTTP(out, r)
+	if out.Code == http.StatusServiceUnavailable {
+		t.Fatal("slot not released")
 	}
 }
