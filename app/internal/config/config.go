@@ -108,18 +108,39 @@ type Policy struct {
 
 func (p Policy) KillSwitchEnabled() bool { return p.KillSwitch == nil || *p.KillSwitch }
 
+type UDPRelay struct {
+	PortStart        int    `json:"port_start"`
+	PortEnd          int    `json:"port_end"`
+	AdvertiseAddress string `json:"advertise_address"`
+}
+
+// ValidateUDPRelay validates the optional bounded SOCKS relay publication.
+func (l Listener) ValidateUDPRelay() error {
+	if l.UDPRelay == nil {
+		return nil
+	}
+	r := l.UDPRelay
+	host, _, err := net.SplitHostPort(l.Listen)
+	bind, advertised := net.ParseIP(host), net.ParseIP(r.AdvertiseAddress)
+	if l.Type != "socks5" || !l.UDP || err != nil || bind == nil || advertised == nil || advertised.IsUnspecified() || advertised.IsMulticast() || (!advertised.IsGlobalUnicast() && !advertised.IsLoopback()) || (bind.To4() == nil) != (advertised.To4() == nil) || r.PortStart < 1 || r.PortEnd > 65535 || r.PortEnd < r.PortStart || r.PortEnd-r.PortStart >= 256 {
+		return errors.New("invalid UDP relay")
+	}
+	return nil
+}
+
 type Listener struct {
-	Name           string   `json:"name"`
-	Type           string   `json:"type"`
-	Listen         string   `json:"listen"`
-	Pool           string   `json:"pool"`
-	Policy         string   `json:"policy"`
-	Authentication bool     `json:"authentication,omitempty"`
-	UDP            bool     `json:"udp,omitempty"`
-	Users          []User   `json:"users,omitempty"`
-	AllowedSources []string `json:"allowed_sources,omitempty"`
-	TUNAddress     []string `json:"tun_address,omitempty"`
-	TUNRoutes      []string `json:"tun_routes,omitempty"`
+	Name           string    `json:"name"`
+	Type           string    `json:"type"`
+	Listen         string    `json:"listen"`
+	Pool           string    `json:"pool"`
+	Policy         string    `json:"policy"`
+	Authentication bool      `json:"authentication,omitempty"`
+	UDP            bool      `json:"udp,omitempty"`
+	UDPRelay       *UDPRelay `json:"udp_relay,omitempty"`
+	Users          []User    `json:"users,omitempty"`
+	AllowedSources []string  `json:"allowed_sources,omitempty"`
+	TUNAddress     []string  `json:"tun_address,omitempty"`
+	TUNRoutes      []string  `json:"tun_routes,omitempty"`
 }
 type Config struct {
 	Sources        []Source        `json:"sources"`
@@ -359,6 +380,9 @@ func (c *Config) validate() error {
 		}
 		if l.Type != "http" && l.Type != "socks5" && l.Type != "tun" {
 			return invalid("listener type")
+		}
+		if err := l.ValidateUDPRelay(); err != nil {
+			return invalid("listener UDP relay")
 		}
 		if l.UDP && l.Type != "socks5" && l.Type != "tun" {
 			return invalid("listener UDP: only SOCKS5 and TUN support UDP")

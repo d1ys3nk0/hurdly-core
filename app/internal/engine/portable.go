@@ -238,6 +238,9 @@ func ValidatePortable(c *config.Config) error {
 	}
 	seenTUN := false
 	for _, l := range c.Listeners {
+		if err := l.ValidateUDPRelay(); err != nil {
+			return err
+		}
 		if l.Type == "tun" {
 			if seenTUN || l.Authentication || len(l.Users) > 0 || len(l.AllowedSources) > 0 || len(l.TUNAddress) == 0 || len(l.TUNRoutes) == 0 {
 				return errors.New("TUN requires one address and route configuration")
@@ -353,8 +356,16 @@ func startPortable(ctx context.Context, c *config.Config, poolExits map[string]j
 		kind := l.Type
 		if kind == "socks5" {
 			kind = "socks"
+			if l.UDPRelay != nil {
+				kind = "hurdly-socks-relay"
+			}
 		}
 		in := map[string]any{"type": kind, "tag": l.Name, "listen": host, "listen_port": n}
+		if l.UDPRelay != nil {
+			in["relay_port_start"] = l.UDPRelay.PortStart
+			in["relay_port_end"] = l.UDPRelay.PortEnd
+			in["relay_advertise_address"] = l.UDPRelay.AdvertiseAddress
+		}
 		if l.Authentication {
 			in["users"] = l.Users
 		}
@@ -394,7 +405,9 @@ func startPortable(ctx context.Context, c *config.Config, poolExits map[string]j
 	outbound.Register[struct{}](registry, "hurdly-dispatch", func(ctx context.Context, _ adapter.Router, _ log.ContextLogger, tag string, _ struct{}) (adapter.Outbound, error) {
 		return &portableDispatcher{Adapter: outbound.NewAdapter("hurdly-dispatch", tag, []string{N.NetworkTCP, N.NetworkUDP}, nil), router: decider, selectors: selectors, onSelected: options.OnSelected, out: service.FromContext[adapter.OutboundManager](ctx), connections: service.FromContext[adapter.ConnectionManager](ctx), pools: poolTags, sources: sources, inboundPools: inboundPools, udpEnabled: udpEnabled}, nil
 	})
-	ctx = box.Context(service.ExtendContext(ctx), include.InboundRegistry(), registry, include.EndpointRegistry(), include.DNSTransportRegistry(), include.ServiceRegistry(), include.CertificateProviderRegistry())
+	inboundRegistry := include.InboundRegistry()
+	registerSOCKSUDPRelayInbound(inboundRegistry)
+	ctx = box.Context(service.ExtendContext(ctx), inboundRegistry, registry, include.EndpointRegistry(), include.DNSTransportRegistry(), include.ServiceRegistry(), include.CertificateProviderRegistry())
 	opts, err := singjson.UnmarshalExtendedContext[option.Options](ctx, data)
 	if err != nil {
 		return nil, errors.New("invalid engine options")

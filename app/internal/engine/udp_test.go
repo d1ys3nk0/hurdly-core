@@ -307,3 +307,71 @@ func TestPoolCloseUDPCancelsAndJoinsPendingProbe(t *testing.T) {
 		t.Fatalf("unexpected admission after cancellation: %+v", got)
 	}
 }
+
+func TestPortableSOCKSUDPConfiguredRelay(t *testing.T) {
+	dest, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dest.Close()
+	go func() {
+		b := make([]byte, 128)
+		n, a, e := dest.ReadFrom(b)
+		if e == nil {
+			_, _ = dest.WriteTo(b[:n], a)
+		}
+	}()
+	reserved, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := reserved.LocalAddr().(*net.UDPAddr).Port
+	reserved.Close()
+	l, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := l.Addr().String()
+	l.Close()
+	cfg := &config.Config{Policies: []config.Policy{{Name: "r", DefaultAction: "direct"}}, Listeners: []config.Listener{{Name: "l", Type: "socks5", Listen: addr, Pool: "p", Policy: "r", UDP: true, UDPRelay: &config.UDPRelay{PortStart: port, PortEnd: port, AdvertiseAddress: "127.0.0.1"}, AllowedSources: []string{"127.0.0.0/8"}}}}
+	instance, err := engine.StartPortable(context.Background(), cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer instance.Close()
+	c, err := net.DialTimeout("tcp", addr, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+	_, _ = c.Write([]byte{5, 1, 0})
+	auth := make([]byte, 2)
+	if _, err = io.ReadFull(c, auth); err != nil || auth[1] != 0 {
+		t.Fatalf("auth %v %v", auth, err)
+	}
+	_, _ = c.Write([]byte{5, 3, 0, 1, 0, 0, 0, 0, 0, 0})
+	reply := make([]byte, 10)
+	if _, err = io.ReadFull(c, reply); err != nil || reply[1] != 0 {
+		t.Fatalf("associate %v %v", reply, err)
+	}
+	if !net.IP(reply[4:8]).Equal(net.IPv4(127, 0, 0, 1)) || int(reply[8])<<8|int(reply[9]) != port {
+		t.Fatalf("advertised relay %v", reply)
+	}
+	udp, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IP(reply[4:8]), Port: port})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udp.Close()
+	_ = udp.SetDeadline(time.Now().Add(time.Second))
+	target := dest.LocalAddr().(*net.UDPAddr)
+	packet := []byte{0, 0, 0, 1, 127, 0, 0, 1, byte(target.Port >> 8), byte(target.Port), 'o', 'k'}
+	if _, err = udp.Write(packet); err != nil {
+		t.Fatal(err)
+	}
+	b := make([]byte, 128)
+	n, err := udp.Read(b)
+	if err != nil || n < 2 || string(b[n-2:n]) != "ok" {
+		t.Fatalf("relay reply %v %v", b[:n], err)
+	}
+}

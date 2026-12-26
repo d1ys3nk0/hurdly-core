@@ -15,6 +15,16 @@ Add an optional `udp` object to the pool's health profile, alongside its HTTP ta
 
 The configured service must reply with exactly the expected bytes. The profile's round and success thresholds apply. The timeout defaults to five seconds. Without a UDP probe, proxy members are not eligible for UDP; direct policy decisions remain available. A failed UDP probe does not remove a member's TCP eligibility. The probe target should be an appropriate controlled service reachable through the candidate.
 
-A SOCKS5 UDP association is bound to the destination of its first datagram. Datagrams for a different destination on that association are dropped; open another association for that destination. The relay uses an ephemeral UDP port. The current portable listener has no fixed relay-port or advertised-address setting, so a Docker port publication cannot yet provide a predictable externally reachable SOCKS UDP relay.
+A SOCKS5 UDP association is bound to the destination of its first datagram. Datagrams for a different destination on that association are dropped; open another association for that destination. By default the relay uses an ephemeral UDP port. To publish a predictable range, configure an inclusive range and the address reachable by clients on the SOCKS5 listener:
+
+```json
+"udp_relay": {
+  "port_start": 30000,
+  "port_end": 30015,
+  "advertise_address": "192.0.2.10"
+}
+```
+
+The range may contain at most 256 ports. The advertised address must be a unicast IP in the listener's address family. Publish the same UDP port range on the host and container and choose an address clients can reach. Each active association needs a separate port. A local loopback relay has been exercised; Docker port publication has not yet been verified.
 
 The current implementation uses the embedded engine's session idle timeout. Planned member draining and a configurable timeout are not yet complete.

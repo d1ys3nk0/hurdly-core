@@ -144,3 +144,31 @@ func TestPoolStrategy(t *testing.T) {
 		}
 	}
 }
+
+func TestUDPRelayValidation(t *testing.T) {
+	base := config.Listener{Type: "socks5", Listen: "0.0.0.0:1080", UDP: true, UDPRelay: &config.UDPRelay{PortStart: 30000, PortEnd: 30255, AdvertiseAddress: "127.0.0.1"}}
+	if err := base.ValidateUDPRelay(); err != nil {
+		t.Fatal(err)
+	}
+	tests := map[string]func(*config.Listener){
+		"disabled":       func(l *config.Listener) { l.UDP = false },
+		"wrong listener": func(l *config.Listener) { l.Type = "http" },
+		"zero port":      func(l *config.Listener) { l.UDPRelay.PortStart = 0 },
+		"large range":    func(l *config.Listener) { l.UDPRelay.PortEnd++ },
+		"inverted":       func(l *config.Listener) { l.UDPRelay.PortEnd = l.UDPRelay.PortStart - 1 },
+		"unspecified":    func(l *config.Listener) { l.UDPRelay.AdvertiseAddress = "0.0.0.0" },
+		"multicast":      func(l *config.Listener) { l.UDPRelay.AdvertiseAddress = "224.0.0.1" },
+		"family":         func(l *config.Listener) { l.UDPRelay.AdvertiseAddress = "::1" },
+	}
+	for name, change := range tests {
+		t.Run(name, func(t *testing.T) {
+			l := base
+			relay := *base.UDPRelay
+			l.UDPRelay = &relay
+			change(&l)
+			if l.ValidateUDPRelay() == nil {
+				t.Fatal("accepted invalid relay")
+			}
+		})
+	}
+}
