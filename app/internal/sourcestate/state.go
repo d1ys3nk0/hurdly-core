@@ -219,7 +219,7 @@ func (m *Manager) Run(ctx context.Context, interval time.Duration) error {
 func InputsFromConfig(sources []config.Source) ([]source.Input, error) {
 	inputs := make([]source.Input, 0, len(sources))
 	for _, s := range sources {
-		f, err := os.Open(s.Path)
+		f, err := openSource(s.Path)
 		if err != nil {
 			return nil, errState
 		}

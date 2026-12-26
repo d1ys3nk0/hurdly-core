@@ -10,7 +10,9 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -415,5 +417,92 @@ func TestPortableDirectWhileSourceLoading(t *testing.T) {
 	resp.Body.Close()
 	if string(body) != "direct" {
 		t.Fatalf("response %q", body)
+	}
+}
+
+func TestPortableFIFOInputDoesNotBlockShutdown(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("FIFO unsupported")
+	}
+	path := filepath.Join(t.TempDir(), "fifo")
+	if err := exec.Command("mkfifo", path).Run(); err != nil {
+		t.Fatal(err)
+	}
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := l.Addr().String()
+	l.Close()
+	cfg := &config.Config{Sources: []config.Source{{Name: "s", Path: path}}, HealthProfiles: []config.HealthProfile{{Name: "h", Rounds: 1, Successes: 1, Targets: []config.HealthTarget{{URL: "http://example.test/", Bytes: 1}}}}, Pools: []config.Pool{{Name: "p", Sources: []string{"s"}, HealthProfile: "h"}}, Policies: []config.Policy{{Name: "r"}}, Listeners: []config.Listener{{Name: "l", Type: "http", Listen: addr, Pool: "p", Policy: "r", AllowedSources: []string{"127.0.0.0/8"}}}}
+	rt, err := engine.StartPortableRuntime(context.Background(), cfg, engine.PortableOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(time.Second)
+	for rt.SourceFailures() == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if rt.SourceFailures() != 1 {
+		t.Fatal("FIFO was not rejected")
+	}
+	done := make(chan error, 1)
+	go func() { done <- rt.Close() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("shutdown blocked")
+	}
+}
+
+func TestPortableLoadsSubscriptionsConcurrently(t *testing.T) {
+	entered := make(chan struct{}, 2)
+	release := make(chan struct{})
+	defer close(release)
+	var listeners []net.Listener
+	var sources []config.Source
+	for i := 0; i < 2; i++ {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		listeners = append(listeners, l)
+		defer l.Close()
+		go func(l net.Listener) {
+			c, e := l.Accept()
+			if e != nil {
+				return
+			}
+			defer c.Close()
+			entered <- struct{}{}
+			<-release
+		}(l)
+		path := filepath.Join(t.TempDir(), "source")
+		if err = os.WriteFile(path, []byte("https://"+l.Addr().String()), 0600); err != nil {
+			t.Fatal(err)
+		}
+		sources = append(sources, config.Source{Name: fmt.Sprint(i), Path: path})
+	}
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := l.Addr().String()
+	l.Close()
+	cfg := &config.Config{Sources: sources, HealthProfiles: []config.HealthProfile{{Name: "h", Rounds: 1, Successes: 1, Targets: []config.HealthTarget{{URL: "http://example.test/", Bytes: 1}}}}, Pools: []config.Pool{{Name: "p", Sources: []string{"0", "1"}, HealthProfile: "h"}}, Policies: []config.Policy{{Name: "r"}}, Listeners: []config.Listener{{Name: "l", Type: "http", Listen: addr, Pool: "p", Policy: "r", AllowedSources: []string{"127.0.0.0/8"}}}}
+	rt, err := engine.StartPortableRuntime(context.Background(), cfg, engine.PortableOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+	for i := 0; i < 2; i++ {
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("source imports were serialized")
+		}
 	}
 }

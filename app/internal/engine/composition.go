@@ -56,31 +56,51 @@ func StartPortableRuntime(ctx context.Context, c *config.Config, options Portabl
 }
 
 func (r *PortableRuntime) prepare(ctx context.Context, c *config.Config, registry *selectorRegistry) {
-	// Import sources independently so a broken provider does not disable other pools.
+	// Bound concurrent imports; all pools share the resulting candidate batch.
+	type result struct {
+		nodes []source.Candidate
+		err   error
+	}
+	results := make([]result, len(c.Sources))
+	sem := make(chan struct{}, 4)
+	var imports sync.WaitGroup
+	for i, configured := range c.Sources {
+		imports.Add(1)
+		go func(i int, configured config.Source) {
+			defer imports.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				results[i].err = ctx.Err()
+				return
+			}
+			inputs, err := sourcestate.InputsFromConfig([]config.Source{configured})
+			if err == nil {
+				results[i].nodes, err = source.Import(ctx, inputs, source.Options{})
+			}
+			results[i].err = err
+		}(i, configured)
+	}
+	imports.Wait()
+	if ctx.Err() != nil {
+		return
+	}
 	var nodes []source.Candidate
 	index := map[string]int{}
 	failures := 0
-	for _, configured := range c.Sources {
-		if err := ctx.Err(); err != nil {
-			return
-		}
-		inputs, err := sourcestate.InputsFromConfig([]config.Source{configured})
-		if err != nil {
+	for _, result := range results {
+		if result.err != nil {
 			failures++
 			continue
 		}
-		imported, err := source.Import(ctx, inputs, source.Options{})
-		if err != nil {
-			failures++
-			continue
-		}
-		for _, n := range imported {
+		for _, n := range result.nodes {
 			if i, ok := index[n.ID]; ok {
 				nodes[i].Membership = append(nodes[i].Membership, n.Membership...)
-				continue
+			} else {
+				index[n.ID] = len(nodes)
+				nodes = append(nodes, n)
 			}
-			index[n.ID] = len(nodes)
-			nodes = append(nodes, n)
 		}
 	}
 	if len(nodes) == 0 {
