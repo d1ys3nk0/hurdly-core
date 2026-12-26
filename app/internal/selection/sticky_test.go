@@ -198,4 +198,44 @@ func TestStickyFailureExpiryAndConcurrency(t *testing.T) {
 			t.Fatal("concurrent assignment changed")
 		}
 	}
+	// The same candidate batch may be shared, but removal and assignments are pool-local.
+	otherPool := new(pool.Pool)
+	if err := otherPool.Survey(ctx, cfg, candidates); err != nil {
+		t.Fatal(err)
+	}
+	removedPool, _ := selection.New("sticky", p, candidates)
+	removedPool.ConfigureSticky("username", true, time.Hour, 10)
+	independent, _ := selection.New("sticky", otherPool, candidates)
+	independent.ConfigureSticky("username", true, time.Hour, 10)
+	removedID, err := get(removedPool, flow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherFirst, err := get(independent, flow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherSecond, err := get(independent, selection.Flow{Username: "bob"})
+	if err != nil || otherSecond == otherFirst {
+		t.Fatal("independent pool assignments", err)
+	}
+	var remaining []candidateroute.Candidate
+	for _, c := range candidates {
+		if c.ID() != removedID {
+			remaining = append(remaining, c)
+		}
+	}
+	if err := p.Survey(ctx, cfg, remaining); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := get(removedPool, flow); err == nil {
+		t.Fatal("removed strict member bypassed")
+	}
+	if got, err := get(independent, flow); err != nil || got != otherFirst {
+		t.Fatal("removal affected another pool", err)
+	}
+	if got, err := get(independent, selection.Flow{Username: "bob"}); err != nil || got != otherSecond {
+		t.Fatal("other assignment changed", err)
+	}
+
 }
