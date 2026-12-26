@@ -1,19 +1,25 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/d1ys3nk0/hurdly/app/internal/config"
 	"github.com/d1ys3nk0/hurdly/app/internal/engine"
+	"github.com/d1ys3nk0/hurdly/app/internal/pool"
+	"github.com/d1ys3nk0/hurdly/app/internal/watchdog"
 )
 
 func TestWatchdogCommandFailureDoesNotExposeTarget(t *testing.T) {
@@ -84,5 +90,120 @@ func TestWatchdogThroughHurdlyListener(t *testing.T) {
 	code := runWatchdog(context.Background(), []string{"-proxy", "http://" + address, "-target", target.URL + "/secret?token=hidden", "-status-file", filepath.Join(dir, "status"), "-expected-bytes", "7", "-once"}, &out, &stderr)
 	if code != 0 || !strings.Contains(out.String(), `"result":"success"`) || strings.Contains(out.String()+stderr.String(), "hidden") {
 		t.Fatalf("code=%d output=%s error=%s", code, out.String(), stderr.String())
+	}
+}
+
+// A client-facing forwarder can fail independently of the gateway and its upstream health.
+func TestWatchdogDetectsListenerFailureWhilePoolReady(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, b, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		fmt.Fprint(c, "HTTP/1.1 200 Connection Established\r\n\r\n")
+		reader := bufio.NewReader(b)
+		for {
+			req, err := http.ReadRequest(reader)
+			if err != nil {
+				return
+			}
+			req.Body.Close()
+			fmt.Fprint(c, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx")
+		}
+	}))
+	defer upstream.Close()
+	dir := t.TempDir()
+	sourcePath := filepath.Join(dir, "source")
+	if err := os.WriteFile(sourcePath, []byte(upstream.URL), 0600); err != nil {
+		t.Fatal(err)
+	}
+	free, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gateway := free.Addr().String()
+	free.Close()
+	cfg := &config.Config{Sources: []config.Source{{Name: "s", Path: sourcePath}}, HealthProfiles: []config.HealthProfile{{Name: "h", Rounds: 1, Successes: 1, Targets: []config.HealthTarget{{URL: "http://fixture.test/health", Bytes: 1}}}}, Pools: []config.Pool{{Name: "p", Sources: []string{"s"}, HealthProfile: "h"}}, Policies: []config.Policy{{Name: "r"}}, Listeners: []config.Listener{{Name: "l", Type: "http", Listen: gateway, Pool: "p", Policy: "r", AllowedSources: []string{"127.0.0.0/8"}}}}
+	rt, err := engine.StartPortableRuntime(context.Background(), cfg, engine.PortableOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		snap, err := rt.Snapshot("p")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if snap.Complete && snap.State == pool.Ready && len(snap.Active) > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("pool did not qualify: %+v", snap)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	front, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer front.Close()
+	var broken atomic.Bool
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			client, err := front.Accept()
+			if err != nil {
+				return
+			}
+			if broken.Load() {
+				client.Close()
+				continue
+			}
+			go func() {
+				defer client.Close()
+				dest, err := net.Dial("tcp", gateway)
+				if err != nil {
+					return
+				}
+				defer dest.Close()
+				go io.Copy(dest, client)
+				io.Copy(client, dest)
+			}()
+		}
+	}()
+	defer func() { front.Close(); <-done }()
+	status := filepath.Join(dir, "watchdog.json")
+	run := func(proxy string) (int, string) {
+		var out, stderr bytes.Buffer
+		code := runWatchdog(context.Background(), []string{"-proxy", "http://" + proxy, "-target", "http://fixture.test/data?token=hidden", "-status-file", status, "-expected-bytes", "1", "-timeout", "1s", "-once"}, &out, &stderr)
+		if strings.Contains(out.String()+stderr.String(), "hidden") {
+			t.Fatal("target leaked")
+		}
+		return code, out.String()
+	}
+	if code, out := run(front.Addr().String()); code != 0 {
+		t.Fatalf("initial transfer %d %s", code, out)
+	}
+	broken.Store(true)
+	if code, out := run(front.Addr().String()); code != 1 || !strings.Contains(out, `"result":"failed"`) {
+		t.Fatalf("broken listener %d %s", code, out)
+	}
+	snapshot, state := watchdog.ReadStatus(status, time.Now(), time.Minute)
+	if state != watchdog.Fresh || snapshot.Result != watchdog.Failed {
+		t.Fatalf("status %+v %s", snapshot, state)
+	}
+	_, state = watchdog.ReadStatus(status, snapshot.CompletedAt.Add(2*time.Minute), time.Minute)
+	if state != watchdog.Stale {
+		t.Fatal(state)
+	}
+	snap, err := rt.Snapshot("p")
+	if err != nil || !snap.Complete || snap.State != pool.Ready || len(snap.Active) == 0 {
+		t.Fatalf("pool no longer ready: %+v %v", snap, err)
+	}
+	if code, out := run(gateway); code != 0 {
+		t.Fatalf("gateway transfer %d %s", code, out)
 	}
 }
