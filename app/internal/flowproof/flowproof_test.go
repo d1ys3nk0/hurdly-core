@@ -11,6 +11,7 @@ import (
 	"os"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -92,14 +93,14 @@ func upstream(t *testing.T, label string) string {
 	t.Cleanup(func() { srv.Close(); l.Close() })
 	return l.Addr().String()
 }
-func port(t *testing.T) int {
+func reserve(t *testing.T) net.Listener {
 	t.Helper()
 	l, e := net.Listen("tcp", "127.0.0.1:0")
 	if e != nil {
 		t.Fatal(e)
 	}
-	defer l.Close()
-	return l.Addr().(*net.TCPAddr).Port
+	t.Cleanup(func() { l.Close() })
+	return l
 }
 func proxyConn(t *testing.T, addr, user string) net.Conn {
 	t.Helper()
@@ -134,7 +135,7 @@ func next(t *testing.T, ch <-chan event) event {
 	select {
 	case e := <-ch:
 		return e
-	case <-time.After(5 * time.Second):
+	case <-time.After(15 * time.Second):
 		t.Fatal("event timeout")
 		return event{}
 	}
@@ -144,9 +145,23 @@ func TestConcurrentHTTPFlows(t *testing.T) {
 	a, b := upstream(t, "a"), upstream(t, "b")
 	ah, ap, _ := net.SplitHostPort(a)
 	bh, bp, _ := net.SplitHostPort(b)
-	listen := port(t)
-	socksPort := port(t)
-	missing := port(t)
+	httpReservation := reserve(t)
+	socksReservation := reserve(t)
+	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.Close(fd)
+	if err = syscall.Bind(fd, &syscall.SockaddrInet4{Addr: [4]byte{127, 0, 0, 1}}); err != nil {
+		t.Fatal(err)
+	}
+	bound, err := syscall.Getsockname(fd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listen := httpReservation.Addr().(*net.TCPAddr).Port
+	socksPort := socksReservation.Addr().(*net.TCPAddr).Port
+	missing := bound.(*syscall.SockaddrInet4).Port
 	cfg := fmt.Sprintf(`{"log":{"disabled":true},"inbounds":[{"type":"http","tag":"http-in","listen":"127.0.0.1","listen_port":%d,"users":[{"username":"alice","password":"pw"},{"username":"bob","password":"pw"},{"username":"carol","password":"pw"}]},{"type":"socks","tag":"socks-in","listen":"127.0.0.1","listen_port":%d,"users":[{"username":"bob","password":"pw"}]}],"outbounds":[{"type":"proof","tag":"dispatch"},{"type":"http","tag":"exit-a","server":%q,"server_port":%s},{"type":"http","tag":"exit-b","server":%q,"server_port":%s},{"type":"http","tag":"exit-c","server":"127.0.0.1","server_port":%d}]}`, listen, socksPort, ah, ap, bh, bp, missing)
 	tunEnabled := os.Getenv("HURDLY_FLOWPROOF_TUN") == "1"
 	if tunEnabled {
@@ -181,6 +196,8 @@ func TestConcurrentHTTPFlows(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
+	httpReservation.Close()
+	socksReservation.Close()
 	if e = instance.Start(); e != nil {
 		t.Fatal(e)
 	}

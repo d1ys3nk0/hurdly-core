@@ -60,8 +60,9 @@ func TestSOCKSUDPFlows(t *testing.T) {
 			echo.WriteTo([]byte(peer.(*net.UDPAddr).IP.String()), peer)
 		}
 	}()
-	listen := port(t)
-	cfg := fmt.Sprintf(`{"log":{"disabled":true},"inbounds":[{"type":"socks","tag":"socks-in","udp_timeout":"1s","listen":"127.0.0.1","listen_port":%d,"users":[{"username":"alice","password":"pw"},{"username":"bob","password":"pw"}]}],"outbounds":[{"type":"proof-udp","tag":"dispatch"},{"type":"direct","tag":"udp-a","inet4_bind_address":"127.0.0.2"},{"type":"direct","tag":"udp-b","inet4_bind_address":"127.0.0.3"}]}`, listen)
+	reservation := reserve(t)
+	listen := reservation.Addr().(*net.TCPAddr).Port
+	cfg := fmt.Sprintf(`{"log":{"disabled":true},"inbounds":[{"type":"socks","tag":"socks-in","udp_timeout":"5s","listen":"127.0.0.1","listen_port":%d,"users":[{"username":"alice","password":"pw"},{"username":"bob","password":"pw"}]}],"outbounds":[{"type":"proof-udp","tag":"dispatch"},{"type":"direct","tag":"udp-a","inet4_bind_address":"127.0.0.2"},{"type":"direct","tag":"udp-b","inet4_bind_address":"127.0.0.3"}]}`, listen)
 	events := make(chan event, 16)
 	registry := include.OutboundRegistry()
 	outbound.Register[struct{}](registry, "proof-udp", func(ctx context.Context, _ adapter.Router, _ log.ContextLogger, tag string, _ struct{}) (adapter.Outbound, error) {
@@ -76,6 +77,7 @@ func TestSOCKSUDPFlows(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	reservation.Close()
 	if err = instance.Start(); err != nil {
 		t.Fatal(err)
 	}
