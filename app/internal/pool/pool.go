@@ -4,6 +4,7 @@ package pool
 import (
 	"context"
 	"errors"
+	"reflect"
 	"sort"
 	"sync"
 	"time"
@@ -53,6 +54,8 @@ type Pool struct {
 	mu       sync.RWMutex
 	snapshot Snapshot
 	running  bool
+	routes   map[string]*health.Route
+	profile  health.Profile
 }
 
 func (p *Pool) Snapshot() Snapshot {
@@ -69,7 +72,7 @@ func (p *Pool) Snapshot() Snapshot {
 func (p *Pool) publish(s Snapshot) { p.mu.Lock(); p.snapshot = s; p.mu.Unlock() }
 
 // Survey is synchronous; callers may run different pools concurrently. Each invocation
-// publishes only results measured by that invocation, never an old snapshot.
+// retains still-present, previously qualified members during a repeat survey.
 func (p *Pool) Survey(ctx context.Context, c Config, candidates []Candidate, monitor *health.Monitor) error {
 	if monitor == nil {
 		return errors.New("missing health monitor")
@@ -95,7 +98,22 @@ func (p *Pool) survey(ctx context.Context, c Config, candidates []Candidate, eva
 		return errors.New("survey already running")
 	}
 	p.running = true
-	p.snapshot = Snapshot{State: Waiting}
+	old := append(append([]Member(nil), p.snapshot.Active...), p.snapshot.Reserve...)
+	retained := map[string]Member{}
+	if reflect.DeepEqual(p.profile, c.Profile) {
+		for _, m := range old {
+			for _, n := range candidates {
+				if m.ID == n.Source.ID && p.routes[m.ID] == n.Route {
+					retained[m.ID] = m
+				}
+			}
+		}
+	}
+	p.routes = make(map[string]*health.Route, len(candidates))
+	for _, n := range candidates {
+		p.routes[n.Source.ID] = n.Route
+	}
+	p.profile = c.Profile
 	p.mu.Unlock()
 	defer func() { p.mu.Lock(); p.running = false; p.mu.Unlock() }()
 	ordered := append([]Candidate(nil), candidates...)
@@ -109,6 +127,7 @@ func (p *Pool) survey(ctx context.Context, c Config, candidates []Candidate, eva
 	defer cancel()
 	type result struct {
 		member   Member
+		id       string
 		eligible bool
 	}
 	jobs := make(chan Candidate)
@@ -137,9 +156,9 @@ func (p *Pool) survey(ctx context.Context, c Config, candidates []Candidate, eva
 						a, b := durations[len(durations)/2-1], median
 						median = a + (b-a)/2
 					}
-					results <- result{Member{n.Source.ID, median}, true}
+					results <- result{member: Member{n.Source.ID, median}, id: n.Source.ID, eligible: true}
 				} else {
-					results <- result{}
+					results <- result{id: n.Source.ID}
 				}
 			}
 		}()
@@ -164,12 +183,32 @@ func (p *Pool) survey(ctx context.Context, c Config, candidates []Candidate, eva
 			}
 			return members[i].ID < members[j].ID
 		})
+		shown := members
+		if !complete {
+			shown = make([]Member, 0, len(retained)+len(members))
+			for _, m := range retained {
+				shown = append(shown, m)
+			}
+			if !c.Full {
+				for _, m := range members {
+					if _, ok := retained[m.ID]; !ok {
+						shown = append(shown, m)
+					}
+				}
+			}
+			sort.Slice(shown, func(i, j int) bool {
+				if shown[i].Median != shown[j].Median {
+					return shown[i].Median < shown[j].Median
+				}
+				return shown[i].ID < shown[j].ID
+			})
+		}
 		s := Snapshot{State: Waiting, Complete: complete}
-		if len(members) >= c.Minimum && (!c.Full || complete) {
+		if len(shown) >= c.Minimum {
 			s.State = Ready
-			end := min(len(members), c.ActiveLimit)
-			s.Active = append([]Member(nil), members[:end]...)
-			s.Reserve = append([]Member(nil), members[end:]...)
+			end := min(len(shown), c.ActiveLimit)
+			s.Active = append([]Member(nil), shown[:end]...)
+			s.Reserve = append([]Member(nil), shown[end:]...)
 		} else if complete {
 			s.State = Degraded
 		}
@@ -178,6 +217,9 @@ func (p *Pool) survey(ctx context.Context, c Config, candidates []Candidate, eva
 	publish(false)
 	for r := range results {
 		completed++
+		if !c.Full || !r.eligible {
+			delete(retained, r.id)
+		}
 		if r.eligible {
 			members = append(members, r.member)
 		}
@@ -187,9 +229,7 @@ func (p *Pool) survey(ctx context.Context, c Config, candidates []Candidate, eva
 	publish(complete)
 	if ctx.Err() != nil {
 		p.mu.Lock()
-		if p.snapshot.State == Waiting {
-			p.snapshot.State = Degraded
-		}
+		p.snapshot.State = Degraded
 		p.mu.Unlock()
 		return ctx.Err()
 	}

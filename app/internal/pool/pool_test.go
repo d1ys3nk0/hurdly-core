@@ -3,6 +3,7 @@ package pool
 import (
 	"bufio"
 	"context"
+	"fmt"
 	"github.com/d1ys3nk0/hurdly/app/internal/health"
 	"github.com/d1ys3nk0/hurdly/app/internal/source"
 	"github.com/sagernet/sing-box/adapter"
@@ -210,5 +211,41 @@ func TestIncompleteFullSurveyDoesNotAdmit(t *testing.T) {
 func TestUnsurveyedPoolIsWaiting(t *testing.T) {
 	if s := new(Pool).Snapshot(); s.State != Waiting || s.Complete || len(s.Active) != 0 {
 		t.Fatalf("initial: %+v", s)
+	}
+}
+
+func TestRepeatSurveyRetainsAndRemoves(t *testing.T) {
+	for _, full := range []bool{false, true} {
+		t.Run(fmt.Sprint(full), func(t *testing.T) {
+			p := new(Pool)
+			cfg := Config{Minimum: 1, ActiveLimit: 2, Parallel: 1, Full: full, SurveyTimeout: time.Second, Profile: profile()}
+			a, b := new(health.Route), new(health.Route)
+			nodes := []Candidate{{Source: source.Candidate{ID: "a"}, Route: a}, {Source: source.Candidate{ID: "b"}, Route: b}}
+			success := func(context.Context, *health.Route, health.Profile) (health.Decision, error) {
+				return health.Decision{Eligible: true, Results: [][]health.Measurement{{{OK: true, Duration: time.Millisecond}}}}, nil
+			}
+			if err := p.survey(context.Background(), cfg, nodes, success); err != nil {
+				t.Fatal(err)
+			}
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			done := make(chan error, 1)
+			go func() {
+				done <- p.survey(context.Background(), cfg, nodes[:1], func(ctx context.Context, r *health.Route, pr health.Profile) (health.Decision, error) {
+					close(entered)
+					<-release
+					return success(ctx, r, pr)
+				})
+			}()
+			<-entered
+			s := p.Snapshot()
+			if s.State != Ready || s.Complete || len(s.Active) != 1 || s.Active[0].ID != "a" {
+				t.Fatalf("repeat: %+v", s)
+			}
+			close(release)
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
