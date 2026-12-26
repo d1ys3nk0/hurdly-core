@@ -20,12 +20,18 @@ type Result struct {
 	Lost        []string
 	Assessments map[string]health.Assessment
 	Reference   *health.Decision
+	Complete    bool
+	AllFailed   bool
 }
 
 // Recheck measures the bound candidates afresh. Only failures corroborated by
 // same-target peer measurements are removed. A reference is observed when
 // enabled but cannot trigger full-pool removal on a single round.
 func Recheck(ctx context.Context, p *pool.Pool, cfg pool.Config, bound []candidateroute.Candidate, ref Reference) (Result, error) {
+	return recheck(ctx, p, cfg, bound, ref, nil)
+}
+
+func recheck(ctx context.Context, p *pool.Pool, cfg pool.Config, bound []candidateroute.Candidate, ref Reference, skip map[string]bool) (Result, error) {
 	result := Result{Assessments: make(map[string]health.Assessment)}
 	if p == nil || cfg.SurveyTimeout <= 0 || health.ValidateProfile(cfg.Profile) != nil || (ref.Enabled && ref.Route == nil) {
 		return result, errors.New("invalid recovery configuration")
@@ -36,7 +42,12 @@ func Recheck(ctx context.Context, p *pool.Pool, cfg pool.Config, bound []candida
 	monitor := new(health.Monitor)
 	decisions := make(map[string]health.Decision, len(bound))
 	valid := make(map[string]bool, len(bound))
+	attempted := 0
 	for _, c := range bound {
+		if skip[c.ID()] {
+			continue
+		}
+		attempted++
 		d, err := c.Evaluate(ctx, cfg.Profile, monitor)
 		if err == nil {
 			decisions[c.ID()] = d
@@ -46,13 +57,15 @@ func Recheck(ctx context.Context, p *pool.Pool, cfg pool.Config, bound []candida
 			return result, ctx.Err()
 		}
 	}
-	allFailed := len(bound) > 0 && len(decisions) == len(bound)
+	result.Complete = attempted > 0 && len(decisions) == attempted
+	allFailed := result.Complete
 	for _, d := range decisions {
 		if d.Eligible {
 			allFailed = false
 			break
 		}
 	}
+	result.AllFailed = allFailed
 	if ref.Enabled && allFailed {
 		d, err := new(health.Monitor).Evaluate(ctx, ref.Route, cfg.Profile, 0)
 		if err == nil {
