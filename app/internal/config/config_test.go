@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/d1ys3nk0/hurdly/app/internal/config"
 )
@@ -78,5 +79,21 @@ func TestPoolReferenceDiagnostics(t *testing.T) {
 		if err == nil || err.Error() != tc.want {
 			t.Fatalf("got %v, want %q", err, tc.want)
 		}
+	}
+}
+
+func TestHealthTargets(t *testing.T) {
+	data := `{"sources":[{"name":"s","path":"nodes"}],"health_profiles":[{"name":"h","rounds":1,"successes":1,"targets":[{"url":"http://127.0.0.1:8081/health","bytes":4}]}],"pools":[{"name":"p","sources":["s"],"health_profile":"h"}],"policies":[{"name":"r"}],"listeners":[{"name":"l","type":"http","listen":"127.0.0.1:8080","pool":"p","policy":"r"}]}`
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := c.HealthProfiles[0].Profile()
+	if len(p.Targets) != 1 || !p.Targets[0].Required || p.Targets[0].Probe.Status != 200 || p.Targets[0].Probe.Timeout != 5*time.Second {
+		t.Fatalf("defaults: %+v", p)
 	}
 }

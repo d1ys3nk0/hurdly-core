@@ -70,7 +70,7 @@ func TestCandidateProxyProfiles(t *testing.T) {
 	addr := strings.TrimPrefix(proxy.URL, "http://")
 	host, portText, _ := net.SplitHostPort(addr)
 	port, _ := strconv.Atoi(portText)
-	cfg := fmt.Sprintf(`{"outbounds":[{"type":"http","tag":"candidate","server":%q,"server_port":%d}]}`, host, port)
+	cfg := fmt.Sprintf(`{"outbounds":[{"type":"http","tag":"candidate","server":%q,"server_port":%d},{"type":"direct","tag":"reference"}]}`, host, port)
 	box, err := engine.Start(context.Background(), []byte(cfg))
 	if err != nil {
 		t.Fatal(err)
@@ -102,6 +102,20 @@ func TestCandidateProxyProfiles(t *testing.T) {
 	failed, err := new(Monitor).Evaluate(context.Background(), route, Profile{Name: "offline", Rounds: 1, Successes: 1, Targets: []Target{{Probe: general, Required: true}}}, 0)
 	if err != nil || failed.Eligible || generalHits.Load() != 1 {
 		t.Fatalf("proxy failure reached provider: %+v %v", failed, err)
+	}
+	referenceOut, ok := box.Outbound().Outbound("reference")
+	if !ok {
+		t.Fatal("missing reference")
+	}
+	reference, _ := NewRoute(referenceOut)
+	ref, err := new(Monitor).Evaluate(context.Background(), reference, Profile{Name: "reference", Rounds: 1, Successes: 1, Targets: []Target{{Probe: general, Required: true}}}, 0)
+	if err != nil || Compare(failed.Results[0][0], ref.Results[0][0]) != CandidatePathFailed {
+		t.Fatalf("candidate evidence: %+v %v", ref, err)
+	}
+	provider.Close()
+	ref, err = new(Monitor).Evaluate(context.Background(), reference, Profile{Name: "reference", Rounds: 1, Successes: 1, Targets: []Target{{Probe: general, Required: true}}}, 0)
+	if err != nil || Compare(failed.Results[0][0], ref.Results[0][0]) != Inconclusive {
+		t.Fatalf("provider outage evidence: %+v %v", ref, err)
 	}
 
 }
@@ -203,5 +217,95 @@ func TestUDPReplyAndOptionalThreshold(t *testing.T) {
 	d, err := new(Monitor).Evaluate(context.Background(), route, Profile{Name: "threshold", Rounds: 3, Successes: 2, Targets: []Target{{Probe: good, Required: true}, {Probe: optional}}}, 0)
 	if err != nil || !d.Eligible || hits.Load() != 3 {
 		t.Fatalf("threshold: %+v %v hits=%d", d, err, hits.Load())
+	}
+}
+
+func TestUDPThroughSOCKSCandidate(t *testing.T) {
+	provider, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer provider.Close()
+	received := make(chan string, 1)
+	go func() {
+		b := make([]byte, 16)
+		n, peer, e := provider.ReadFrom(b)
+		if e == nil {
+			received <- string(b[:n])
+			_, _ = provider.WriteTo([]byte("pong"), peer)
+		}
+	}()
+	reserve, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inbound := reserve.Addr().String()
+	_, portText, _ := net.SplitHostPort(inbound)
+	port, _ := strconv.Atoi(portText)
+	reserve.Close()
+	observer, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer observer.Close()
+	connections := make(chan struct{}, 1)
+	go func() {
+		c, e := observer.Accept()
+		if e != nil {
+			return
+		}
+		connections <- struct{}{}
+		up, e := net.Dial("tcp", inbound)
+		if e != nil {
+			c.Close()
+			return
+		}
+		go func() { _, _ = io.Copy(up, c); up.Close() }()
+		_, _ = io.Copy(c, up)
+		c.Close()
+	}()
+	host, proxyPortText, _ := net.SplitHostPort(observer.Addr().String())
+	proxyPort, _ := strconv.Atoi(proxyPortText)
+	cfg := fmt.Sprintf(`{"log":{"disabled":true},"inbounds":[{"type":"socks","listen":"127.0.0.1","listen_port":%d}],"outbounds":[{"type":"direct","tag":"relay"},{"type":"socks","tag":"candidate","server":%q,"server_port":%d}],"route":{"final":"relay"}}`, port, host, proxyPort)
+	box, err := engine.Start(context.Background(), []byte(cfg))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer box.Close()
+	out, ok := box.Outbound().Outbound("candidate")
+	if !ok {
+		t.Fatal("missing candidate")
+	}
+	route, err := NewRoute(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = route.UDP(context.Background(), provider.LocalAddr().String(), []byte("ping"), []byte("pong"), time.Second); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-connections:
+	default:
+		t.Fatal("SOCKS candidate was bypassed")
+	}
+	select {
+	case got := <-received:
+		if got != "ping" {
+			t.Fatal(got)
+		}
+	default:
+		t.Fatal("provider did not receive request")
+	}
+}
+
+func TestFailureEvidence(t *testing.T) {
+	if got := Compare(Measurement{OK: false}, Measurement{OK: true}); got != CandidatePathFailed {
+		t.Fatalf("candidate path: %s", got)
+	}
+	if got := Compare(Measurement{OK: false}, Measurement{OK: false}); got != Inconclusive {
+		t.Fatalf("shared outage: %s", got)
+	}
+	if got := Compare(Measurement{OK: true}, Measurement{OK: false}); got != Healthy {
+		t.Fatalf("successful candidate: %s", got)
 	}
 }

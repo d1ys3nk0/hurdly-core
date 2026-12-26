@@ -12,6 +12,9 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
+
+	"github.com/d1ys3nk0/hurdly/app/internal/health"
 )
 
 const maxSize = 1 << 20
@@ -21,10 +24,41 @@ type Source struct {
 	Path string `json:"path"`
 }
 type HealthProfile struct {
-	Name      string `json:"name"`
-	Rounds    int    `json:"rounds"`
-	Successes int    `json:"successes"`
+	Name      string         `json:"name"`
+	Rounds    int            `json:"rounds"`
+	Successes int            `json:"successes"`
+	Targets   []HealthTarget `json:"targets,omitempty"`
 }
+
+// HealthTarget describes one HTTP transfer. Omitted status, timeout and required
+// use 200, five seconds and true respectively.
+type HealthTarget struct {
+	URL          string `json:"url"`
+	Status       int    `json:"status,omitempty"`
+	Bytes        int64  `json:"bytes"`
+	Range        string `json:"range,omitempty"`
+	ContentRange string `json:"content_range,omitempty"`
+	TimeoutMS    int    `json:"timeout_ms,omitempty"`
+	Required     *bool  `json:"required,omitempty"`
+}
+
+func (h HealthProfile) Profile() health.Profile {
+	p := health.Profile{Name: h.Name, Rounds: h.Rounds, Successes: h.Successes}
+	for _, t := range h.Targets {
+		status := t.Status
+		if status == 0 {
+			status = 200
+		}
+		timeout := t.TimeoutMS
+		if timeout == 0 {
+			timeout = 5000
+		}
+		required := t.Required == nil || *t.Required
+		p.Targets = append(p.Targets, health.Target{Required: required, Probe: health.Probe{URL: t.URL, Status: status, Bytes: t.Bytes, Range: t.Range, ContentRange: t.ContentRange, Timeout: time.Duration(timeout) * time.Millisecond}})
+	}
+	return p
+}
+
 type Pool struct {
 	Name          string   `json:"name"`
 	Sources       []string `json:"sources"`
@@ -170,6 +204,16 @@ func (c *Config) validate() error {
 	for i, h := range c.HealthProfiles {
 		if h.Name == "" || profiles[h.Name] || h.Rounds < 1 || h.Successes < 1 || h.Successes > h.Rounds {
 			return fmt.Errorf("health_profiles[%d]: invalid name or success threshold", i)
+		}
+		for _, target := range h.Targets {
+			if target.TimeoutMS < 0 || target.TimeoutMS > 600000 {
+				return fmt.Errorf("health_profiles[%d]: invalid targets", i)
+			}
+		}
+		if len(h.Targets) > 0 {
+			if err := health.ValidateProfile(h.Profile()); err != nil {
+				return fmt.Errorf("health_profiles[%d]: invalid targets", i)
+			}
 		}
 		profiles[h.Name] = true
 	}

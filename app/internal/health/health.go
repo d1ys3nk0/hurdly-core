@@ -57,6 +57,28 @@ type Decision struct {
 	Eligible bool
 	Results  [][]Measurement
 }
+
+// Assessment distinguishes a confirmed candidate-path failure from an
+// inconclusive shared provider or reference failure. The reference must be an
+// independent measurement of the same probe taken in the same survey.
+type Assessment string
+
+const (
+	Healthy             Assessment = "healthy"
+	CandidatePathFailed Assessment = "candidate_path_failed"
+	Inconclusive        Assessment = "inconclusive"
+)
+
+func Compare(candidate, reference Measurement) Assessment {
+	if candidate.OK {
+		return Healthy
+	}
+	if reference.OK {
+		return CandidatePathFailed
+	}
+	return Inconclusive
+}
+
 type cacheKey struct {
 	route *Route
 	probe Probe
@@ -71,13 +93,11 @@ type Monitor struct {
 // A failed transfer alone is not proof of node failure: callers must compare an
 // independent provider/reference measurement before assigning that cause.
 func (m *Monitor) Evaluate(ctx context.Context, route *Route, p Profile, freshness time.Duration) (Decision, error) {
-	if route == nil || route.outbound == nil || p.Name == "" || p.Rounds < 1 || p.Successes < 1 || p.Successes > p.Rounds || len(p.Targets) == 0 || freshness < 0 {
+	if route == nil || route.outbound == nil || freshness < 0 {
 		return Decision{}, errors.New("invalid profile or route")
 	}
-	for _, t := range p.Targets {
-		if err := validate(t.Probe); err != nil {
-			return Decision{}, err
-		}
+	if err := ValidateProfile(p); err != nil {
+		return Decision{}, err
 	}
 	d := Decision{Eligible: true, Results: make([][]Measurement, len(p.Targets))}
 	for i, t := range p.Targets {
@@ -112,6 +132,19 @@ func (m *Monitor) Evaluate(ctx context.Context, route *Route, p Profile, freshne
 		}
 	}
 	return d, nil
+}
+
+// ValidateProfile checks a complete executable profile without probing.
+func ValidateProfile(p Profile) error {
+	if p.Name == "" || p.Rounds < 1 || p.Successes < 1 || p.Successes > p.Rounds || len(p.Targets) == 0 {
+		return errors.New("invalid profile")
+	}
+	for _, t := range p.Targets {
+		if err := validate(t.Probe); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 func validate(p Probe) error {
 	u, e := url.Parse(p.URL)
@@ -174,7 +207,7 @@ func (r *Route) UDP(ctx context.Context, address string, request, expected []byt
 	if _, err = c.Write(request); err != nil {
 		return err
 	}
-	b := make([]byte, len(expected)+1)
+	b := make([]byte, 65535)
 	n, err := c.Read(b)
 	if err != nil {
 		return err
