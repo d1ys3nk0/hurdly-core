@@ -140,9 +140,39 @@ func (r *PortableRuntime) prepareCandidates(ctx context.Context, c *config.Confi
 		r.mu.Unlock()
 		return
 	}
-	batch, err := candidateroute.New(ctx, nodes)
+	batch, prepared, selectors, err := buildCandidateGeneration(ctx, c, nodes)
 	if err != nil {
 		return
+	}
+	r.mu.Lock()
+	r.batch = batch
+	r.sourceFailures = failures
+	r.pools = prepared
+	registry.mu.Lock()
+	registry.values = selectors
+	registry.mu.Unlock()
+	r.mu.Unlock()
+	var wg sync.WaitGroup
+	for _, rp := range prepared {
+		wg.Add(1)
+		go func(p *runtimePool) {
+			defer wg.Done()
+			_ = p.pool.Survey(ctx, p.cfg, p.candidates)
+			if ctx.Err() != nil || p.pool.Snapshot().Generation == 0 {
+				return
+			}
+			r.recoveries.Add(1)
+			go func() { defer r.recoveries.Done(); runPoolRecovery(ctx, p, r.recoveryInterval) }()
+		}(rp)
+	}
+	wg.Wait()
+}
+
+// buildCandidateGeneration creates bound routes and pool selectors without publishing them.
+func buildCandidateGeneration(ctx context.Context, c *config.Config, nodes []source.Candidate) (*candidateroute.Batch, map[string]*runtimePool, map[string]*selection.Selector, error) {
+	batch, err := candidateroute.New(ctx, nodes)
+	if err != nil {
+		return nil, nil, nil, errors.New("candidate generation unavailable")
 	}
 	success := false
 	defer func() {
@@ -177,7 +207,7 @@ func (r *PortableRuntime) prepareCandidates(ctx context.Context, c *config.Confi
 		}
 		hp, ok := profiles[pc.HealthProfile]
 		if !ok {
-			return
+			return nil, nil, nil, errors.New("candidate generation unavailable")
 		}
 		p := new(pool.Pool)
 		cfg := pool.Config{Minimum: 1, ActiveLimit: 5, Parallel: 4, SurveyTimeout: 15 * time.Minute, Profile: hp.Profile()}
@@ -187,7 +217,7 @@ func (r *PortableRuntime) prepareCandidates(ctx context.Context, c *config.Confi
 		}
 		sel, err := selection.New(mode, p, members)
 		if err != nil {
-			return
+			return nil, nil, nil, errors.New("candidate generation unavailable")
 		}
 		if mode == "sticky" {
 			sel.ConfigureSticky(pc.Affinity, pc.StickyStrict, time.Duration(pc.StickyTTLSeconds)*time.Second, pc.StickyMaxEntries)
@@ -196,31 +226,10 @@ func (r *PortableRuntime) prepareCandidates(ctx context.Context, c *config.Confi
 		selectors[pc.Name] = sel
 	}
 	if ctx.Err() != nil {
-		return
+		return nil, nil, nil, errors.New("candidate generation unavailable")
 	}
-	r.mu.Lock()
-	r.batch = batch
-	r.sourceFailures = failures
-	r.pools = prepared
-	registry.mu.Lock()
-	registry.values = selectors
-	registry.mu.Unlock()
-	r.mu.Unlock()
 	success = true
-	var wg sync.WaitGroup
-	for _, rp := range prepared {
-		wg.Add(1)
-		go func(p *runtimePool) {
-			defer wg.Done()
-			_ = p.pool.Survey(ctx, p.cfg, p.candidates)
-			if ctx.Err() != nil || p.pool.Snapshot().Generation == 0 {
-				return
-			}
-			r.recoveries.Add(1)
-			go func() { defer r.recoveries.Done(); runPoolRecovery(ctx, p, r.recoveryInterval) }()
-		}(rp)
-	}
-	wg.Wait()
+	return batch, prepared, selectors, nil
 }
 
 // SourceFailures counts inputs unavailable at startup without exposing source values.
