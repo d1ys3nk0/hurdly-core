@@ -435,3 +435,52 @@ func TestPortableTUNBypass(t *testing.T) {
 		t.Fatalf("resolver bypass: %q %v", resolvedBody, err)
 	}
 }
+
+func TestPortableGatewayRoutesUnchanged(t *testing.T) {
+	if os.Getenv("HURDLY_GATEWAY_ROUTES") != "1" {
+		t.Skip("isolated Linux gateway only")
+	}
+	if _, err := os.Stat("/.dockerenv"); err != nil {
+		t.Fatal("Docker container required")
+	}
+	interfaces, err := net.Interfaces()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, it := range interfaces {
+		if it.Name != "lo" && it.Name != "eth0" {
+			t.Fatalf("unexpected interface %s", it.Name)
+		}
+	}
+	snapshot := func() string {
+		a, err := os.ReadFile("/proc/net/route")
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := os.ReadFile("/proc/net/ipv6_route")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(a) + string(b)
+	}
+	before := snapshot()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := l.Addr().String()
+	l.Close()
+	cfg := &config.Config{Policies: []config.Policy{{Name: "p"}}, Listeners: []config.Listener{{Name: "http", Type: "http", Listen: addr, Pool: "p", Policy: "p", AllowedSources: []string{"127.0.0.0/8"}}}}
+	instance, err := engine.StartPortable(context.Background(), cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	during := snapshot()
+	if err = instance.Close(); err != nil {
+		t.Fatal(err)
+	}
+	after := snapshot()
+	if before != during || before != after {
+		t.Fatal("gateway changed namespace routes")
+	}
+}
