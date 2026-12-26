@@ -164,3 +164,50 @@ func TestPortableFailsClosed(t *testing.T) {
 		t.Fatalf("unrestricted listener: %v", err)
 	}
 }
+
+func TestPortableRestrictionsRejectAccess(t *testing.T) {
+	next := func() string {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer l.Close()
+		return l.Addr().String()
+	}
+	restricted, authenticated := next(), next()
+	for restricted == authenticated {
+		authenticated = next()
+	}
+	cfg := &config.Config{Policies: []config.Policy{{Name: "direct", DefaultAction: "direct"}}, Listeners: []config.Listener{
+		{Name: "restricted", Type: "http", Listen: restricted, Pool: "p", Policy: "direct", AllowedSources: []string{"192.0.2.0/24"}},
+		{Name: "authenticated", Type: "http", Listen: authenticated, Pool: "p", Policy: "direct", Authentication: true, Users: []config.User{{Username: "alice", Password: "pw"}}},
+	}}
+	dest := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, "reached") }))
+	defer dest.Close()
+	instance, err := engine.StartPortable(context.Background(), cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer instance.Close()
+	for _, u := range []*url.URL{{Scheme: "http", Host: restricted}, {Scheme: "http", Host: authenticated}, {Scheme: "http", Host: authenticated, User: url.UserPassword("alice", "wrong")}} {
+		client := http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(u)}, Timeout: 2 * time.Second}
+		resp, e := client.Get(dest.URL)
+		if e == nil {
+			resp.Body.Close()
+			if resp.StatusCode < 400 {
+				t.Fatalf("unauthorized request succeeded: %s", resp.Status)
+			}
+		}
+	}
+	u := &url.URL{Scheme: "http", Host: authenticated, User: url.UserPassword("alice", "pw")}
+	client := http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(u)}, Timeout: 2 * time.Second}
+	resp, err := client.Get(dest.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil || string(body) != "reached" {
+		t.Fatalf("authorized: %q %v", body, err)
+	}
+}
