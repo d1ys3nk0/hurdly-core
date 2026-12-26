@@ -18,6 +18,14 @@ var version = "dev"
 func main() {
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
+		case "watchdog":
+			ctx, cancel := signalContext()
+			code := runWatchdog(ctx, os.Args[2:], os.Stdout, os.Stderr)
+			cancel()
+			if code != 0 {
+				os.Exit(code)
+			}
+			return
 		case "status", "pools", "servers", "events", "select", "resurvey", "diagnose", "reload":
 			if err := control(os.Args[1:]); err != nil {
 				fmt.Fprintln(os.Stderr, err)

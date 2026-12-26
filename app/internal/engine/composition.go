@@ -44,6 +44,7 @@ type PortableRuntime struct {
 	registry         *selectorRegistry
 	blocked          *blockedCounters
 	fallbackFlows    *fallbackRegistry
+	flows            *flowCounters
 	config           *config.Config
 	statePath        string
 	sourceOptions    source.Options
@@ -71,13 +72,14 @@ func startPortableRuntimeWithSourceOptions(ctx context.Context, c *config.Config
 	registry := &selectorRegistry{values: map[string]*selection.Selector{}}
 	counters := &blockedCounters{values: map[string]uint64{}}
 	options.blocked = counters
+	options.flows = &flowCounters{}
 	options.fallbackFlows = &fallbackRegistry{flows: map[uint64]func(){}}
 	instance, err := startPortable(ctx, c, nil, registry, options)
 	if err != nil {
 		return nil, err
 	}
 	runCtx, cancel := context.WithCancel(ctx)
-	r := &PortableRuntime{instance: instance, cancel: cancel, runtimeCtx: runCtx, recoveryInterval: interval, drainTimeout: 30 * time.Second, registry: registry, blocked: counters, fallbackFlows: options.fallbackFlows, config: c, statePath: os.Getenv("HURDLY_SOURCE_STATE_FILE"), sourceOptions: sourceOpts, pools: map[string]*runtimePool{}}
+	r := &PortableRuntime{instance: instance, cancel: cancel, runtimeCtx: runCtx, recoveryInterval: interval, drainTimeout: 30 * time.Second, registry: registry, blocked: counters, fallbackFlows: options.fallbackFlows, flows: options.flows, config: c, statePath: os.Getenv("HURDLY_SOURCE_STATE_FILE"), sourceOptions: sourceOpts, pools: map[string]*runtimePool{}}
 	for _, p := range c.Pools {
 		r.pools[p.Name] = &runtimePool{pool: new(pool.Pool)}
 	}
@@ -389,4 +391,9 @@ func (r *PortableRuntime) ReloadPolicy(reload func(before func()) error) error {
 			closeFlow()
 		}
 	})
+}
+
+// ActiveFlows reports in-flight inbound connections and packet associations.
+func (r *PortableRuntime) ActiveFlows() (int64, int64) {
+	return r.flows.tcp.Load(), r.flows.udp.Load()
 }

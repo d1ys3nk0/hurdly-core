@@ -156,6 +156,16 @@ func HandlerWithEvents(token, eventsToken string, backend Backend, hub *Hub) (ht
 		return nil, errors.New("token, backend and event hub are required")
 	}
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/metrics", func(w http.ResponseWriter, r *http.Request) {
+		if b, ok := backend.(interface {
+			Metrics(context.Context) (any, error)
+		}); ok {
+			v, err := b.Metrics(r.Context())
+			respond(w, v, err)
+			return
+		}
+		respond(w, nil, ErrUnavailable)
+	})
 	mux.HandleFunc("GET /v1/status", func(w http.ResponseWriter, r *http.Request) { s, e := backend.Snapshot(r.Context()); respond(w, s, e) })
 	mux.HandleFunc("POST /v1/select", func(w http.ResponseWriter, r *http.Request) {
 		var v Selection

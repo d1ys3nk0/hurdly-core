@@ -21,6 +21,7 @@ import (
 	"github.com/d1ys3nk0/hurdly/app/internal/config"
 	"github.com/d1ys3nk0/hurdly/app/internal/management"
 	"github.com/d1ys3nk0/hurdly/app/internal/routing"
+	"github.com/d1ys3nk0/hurdly/app/internal/watchdog"
 )
 
 func TestManagedRuntimeReloadAndControls(t *testing.T) {
@@ -92,6 +93,25 @@ func TestManagedRuntimeReloadAndControls(t *testing.T) {
 		}
 		return res.StatusCode, string(b)
 	}
+	if code, body := request("GET", "/v1/metrics", ""); code != 200 || !strings.Contains(body, `"live":true`) || !strings.Contains(body, `"state":"absent"`) || strings.Contains(body, `"name"`) || strings.Contains(body, "missing") {
+		t.Fatalf("metrics response: %d %s", code, body)
+	}
+	statusPath := filepath.Join(dir, "watchdog.json")
+	t.Setenv("HURDLY_WATCHDOG_STATUS_FILE", statusPath)
+	t.Setenv("HURDLY_WATCHDOG_MAX_AGE", "1m")
+	if err := watchdog.WriteStatus(statusPath, watchdog.Snapshot{CompletedAt: time.Now().Add(-2 * time.Minute), Result: watchdog.Failed}); err != nil {
+		t.Fatal(err)
+	}
+	if code, body := request("GET", "/v1/metrics", ""); code != 200 || !strings.Contains(body, `"state":"stale"`) || !strings.Contains(body, `"result":"failed"`) {
+		t.Fatalf("stale watchdog: %d %s", code, body)
+	}
+	if err := watchdog.WriteStatus(statusPath, watchdog.Snapshot{CompletedAt: time.Now(), Result: watchdog.Success}); err != nil {
+		t.Fatal(err)
+	}
+	if code, body := request("GET", "/v1/metrics", ""); code != 200 || !strings.Contains(body, `"state":"fresh"`) || !strings.Contains(body, `"result":"success"`) {
+		t.Fatalf("fresh watchdog: %d %s", code, body)
+	}
+
 	diagnose := func() string {
 		code, b := request("POST", "/v1/diagnose", `{"inbound":"l","destination":"example.test"}`)
 		if code != 200 {

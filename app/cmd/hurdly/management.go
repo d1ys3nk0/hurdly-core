@@ -20,6 +20,7 @@ import (
 	"github.com/d1ys3nk0/hurdly/app/internal/management"
 	"github.com/d1ys3nk0/hurdly/app/internal/pool"
 	"github.com/d1ys3nk0/hurdly/app/internal/routing"
+	"github.com/d1ys3nk0/hurdly/app/internal/watchdog"
 )
 
 const defaultControlAddress = "127.0.0.1:8765"
@@ -86,6 +87,113 @@ func (m *managedRuntime) Snapshot(context.Context) (management.Snapshot, error) 
 	}
 	return s, nil
 }
+
+// Metrics reports aggregate values and per-pool ordinals, never configuration labels.
+func (m *managedRuntime) Metrics(context.Context) (any, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	type poolMetrics struct {
+		Index           int      `json:"index"`
+		Ready           bool     `json:"ready"`
+		Active          int      `json:"active"`
+		Reserve         int      `json:"reserve"`
+		ProbeAgeSeconds *float64 `json:"probe_age_seconds"`
+		ProbeFailures   uint64   `json:"probe_failures_total"`
+	}
+	type inboundMetrics struct {
+		Index             int    `json:"index"`
+		KillSwitch        bool   `json:"kill_switch"`
+		EffectiveFallback string `json:"effective_fallback"`
+	}
+	type watchdogMetrics struct {
+		State      watchdog.State  `json:"state"`
+		StatusCode int             `json:"status_code,omitempty"`
+		Result     watchdog.Result `json:"result,omitempty"`
+		AgeSeconds *float64        `json:"age_seconds"`
+	}
+	type metrics struct {
+		Watchdog          watchdogMetrics  `json:"watchdog"`
+		Live              bool             `json:"live"`
+		Ready             bool             `json:"ready"`
+		Pools             []poolMetrics    `json:"pools"`
+		Inbounds          []inboundMetrics `json:"inbounds"`
+		Truncated         bool             `json:"truncated"`
+		TCP               int64            `json:"active_tcp"`
+		UDP               int64            `json:"active_udp"`
+		Blocked           uint64           `json:"blocked_total"`
+		SourceFailures    int              `json:"source_failures"`
+		KillSwitchEnabled int              `json:"kill_switch_enabled_inbounds"`
+	}
+	v := metrics{Live: true, Ready: len(m.cfg.Pools) > 0, Pools: make([]poolMetrics, 0, min(len(m.cfg.Pools), 4096)), Inbounds: make([]inboundMetrics, 0, min(len(m.cfg.Listeners), 4096)), Truncated: len(m.cfg.Pools) > 4096 || len(m.cfg.Listeners) > 4096, SourceFailures: m.runtime.SourceFailures()}
+	v.Watchdog.State = watchdog.Absent
+	maxAge := 150 * time.Second
+	if raw := os.Getenv("HURDLY_WATCHDOG_MAX_AGE"); raw != "" {
+		parsed, err := time.ParseDuration(raw)
+		if err != nil || parsed <= 0 || parsed > 24*time.Hour {
+			maxAge = 0
+		} else {
+			maxAge = parsed
+		}
+	}
+	if path := os.Getenv("HURDLY_WATCHDOG_STATUS_FILE"); path != "" && maxAge > 0 {
+		now := time.Now()
+		snap, state := watchdog.ReadStatus(path, now, maxAge)
+		v.Watchdog.State = state
+		if state != watchdog.Absent {
+			age := snap.Age(now).Seconds()
+			v.Watchdog.AgeSeconds = &age
+			v.Watchdog.Result = snap.Result
+			if snap.StatusCode >= 100 && snap.StatusCode <= 599 {
+				v.Watchdog.StatusCode = snap.StatusCode
+			}
+		}
+	}
+	v.TCP, v.UDP = m.runtime.ActiveFlows()
+	for _, count := range m.runtime.BlockedReasons() {
+		v.Blocked += count
+	}
+	for i, l := range m.cfg.Listeners {
+		for _, policy := range m.cfg.Policies {
+			if l.Policy != policy.Name {
+				continue
+			}
+			if policy.KillSwitchEnabled() {
+				v.KillSwitchEnabled++
+			}
+			fallback := "block"
+			for _, p := range m.cfg.Pools {
+				if p.Name == l.Pool && engine.AllowsDirectFallback(policy, p) {
+					fallback = "direct"
+				}
+			}
+			if i < 4096 {
+				v.Inbounds = append(v.Inbounds, inboundMetrics{Index: i, KillSwitch: policy.KillSwitchEnabled(), EffectiveFallback: fallback})
+			}
+		}
+	}
+	for i, p := range m.cfg.Pools {
+		state, err := m.runtime.Snapshot(p.Name)
+		if err != nil {
+			return nil, err
+		}
+		pm := poolMetrics{Index: i, Ready: state.State == pool.Ready, Active: len(state.Active), Reserve: len(state.Reserve), ProbeFailures: state.ProbeFailures}
+		if !state.ProbeCompleted.IsZero() {
+			age := time.Since(state.ProbeCompleted).Seconds()
+			if age < 0 {
+				age = 0
+			}
+			pm.ProbeAgeSeconds = &age
+		}
+		if !pm.Ready {
+			v.Ready = false
+		}
+		if i < 4096 {
+			v.Pools = append(v.Pools, pm)
+		}
+	}
+	return v, nil
+}
+
 func (m *managedRuntime) Select(ctx context.Context, s management.Selection) error {
 	err := m.runtime.Pin(ctx, s.Pool, s.Server)
 	if err == nil {

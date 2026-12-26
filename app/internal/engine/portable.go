@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"sync"
+	"sync/atomic"
 
 	"github.com/d1ys3nk0/hurdly/app/internal/config"
 	"github.com/d1ys3nk0/hurdly/app/internal/routing"
@@ -41,6 +42,7 @@ type portableDispatcher struct {
 	fallbackAllowed map[string]bool
 	blocked         *blockedCounters
 	fallbackFlows   *fallbackRegistry
+	flows           *flowCounters
 }
 
 func (d *portableDispatcher) DialContext(context.Context, string, M.Socksaddr) (net.Conn, error) {
@@ -50,6 +52,7 @@ func (d *portableDispatcher) ListenPacket(context.Context, M.Socksaddr) (net.Pac
 	return nil, errors.New("unsupported packet")
 }
 func (d *portableDispatcher) NewConnection(ctx context.Context, conn net.Conn, m adapter.InboundContext, close N.CloseHandlerFunc) {
+	close = d.trackFlow(ctx, close, false)
 	prefixes := d.sources[m.Inbound]
 	if len(prefixes) > 0 {
 		allowed := false
@@ -60,6 +63,7 @@ func (d *portableDispatcher) NewConnection(ctx context.Context, conn net.Conn, m
 			}
 		}
 		if !allowed {
+			d.block("source_denied")
 			_ = N.CloseOnHandshakeFailure(conn, close, errors.New("source denied"))
 			return
 		}
@@ -151,11 +155,36 @@ func (d *portableDispatcher) NewConnection(ctx context.Context, conn net.Conn, m
 		}
 		if decision.Action == "proxy" {
 			d.block("pool_unavailable")
+		} else {
+			d.block("policy_blocked")
 		}
 		_ = N.CloseOnHandshakeFailure(conn, close, errors.New("route unavailable"))
 		return
 	}
 	d.connections.NewConnection(ctx, target, conn, m, close)
+}
+
+type flowCounters struct{ tcp, udp atomic.Int64 }
+
+func (d *portableDispatcher) trackFlow(ctx context.Context, close N.CloseHandlerFunc, udp bool) N.CloseHandlerFunc {
+	if d.flows == nil {
+		return close
+	}
+	counter := &d.flows.tcp
+	if udp {
+		counter = &d.flows.udp
+	}
+	counter.Add(1)
+	var once sync.Once
+	finish := func() { once.Do(func() { counter.Add(-1) }) }
+	stop := context.AfterFunc(ctx, finish)
+	return func(err error) {
+		stop()
+		finish()
+		if close != nil {
+			close(err)
+		}
+	}
 }
 
 type blockedCounters struct {
@@ -263,7 +292,9 @@ func (c *destinationPacketConn) ReadPacket(b *buf.Buffer) (M.Socksaddr, error) {
 }
 
 func (d *portableDispatcher) NewPacketConnection(ctx context.Context, conn N.PacketConn, m adapter.InboundContext, close N.CloseHandlerFunc) {
+	close = d.trackFlow(ctx, close, true)
 	if !d.udpEnabled[m.Inbound] {
+		d.block("udp_disabled")
 		_ = N.CloseOnHandshakeFailure(conn, close, errors.New("UDP disabled"))
 		return
 	}
@@ -273,6 +304,7 @@ func (d *portableDispatcher) NewPacketConnection(ctx context.Context, conn N.Pac
 		}
 	}
 	if len(d.sources[m.Inbound]) > 0 {
+		d.block("source_denied")
 		_ = N.CloseOnHandshakeFailure(conn, close, errors.New("source denied"))
 		return
 	}
@@ -352,11 +384,13 @@ allowed:
 		return
 	}
 	if decision.Action != "direct" {
+		d.block("policy_blocked")
 		_ = N.CloseOnHandshakeFailure(conn, close, errors.New("route unavailable"))
 		return
 	}
 	target, ok := d.out.Outbound("hurdly-direct")
 	if !ok {
+		d.block("direct_unavailable")
 		_ = N.CloseOnHandshakeFailure(conn, close, errors.New("route unavailable"))
 		return
 	}
@@ -426,6 +460,7 @@ type selectorRegistry struct {
 type PortableOptions struct {
 	blocked       *blockedCounters
 	fallbackFlows *fallbackRegistry
+	flows         *flowCounters
 	Decider       routing.Decider
 	OnSelected    func(routing.Decision, string)
 }
@@ -573,7 +608,7 @@ func startPortable(ctx context.Context, c *config.Config, poolExits map[string]j
 	}
 	registry := include.OutboundRegistry()
 	outbound.Register[struct{}](registry, "hurdly-dispatch", func(ctx context.Context, _ adapter.Router, _ log.ContextLogger, tag string, _ struct{}) (adapter.Outbound, error) {
-		return &portableDispatcher{Adapter: outbound.NewAdapter("hurdly-dispatch", tag, []string{N.NetworkTCP, N.NetworkUDP}, nil), router: decider, selectors: selectors, onSelected: options.OnSelected, out: service.FromContext[adapter.OutboundManager](ctx), connections: service.FromContext[adapter.ConnectionManager](ctx), pools: poolTags, sources: sources, inboundPools: inboundPools, udpEnabled: udpEnabled, fallbackAllowed: fallbackAllowed, blocked: options.blocked, fallbackFlows: options.fallbackFlows}, nil
+		return &portableDispatcher{Adapter: outbound.NewAdapter("hurdly-dispatch", tag, []string{N.NetworkTCP, N.NetworkUDP}, nil), router: decider, selectors: selectors, onSelected: options.OnSelected, out: service.FromContext[adapter.OutboundManager](ctx), connections: service.FromContext[adapter.ConnectionManager](ctx), pools: poolTags, sources: sources, inboundPools: inboundPools, udpEnabled: udpEnabled, fallbackAllowed: fallbackAllowed, blocked: options.blocked, fallbackFlows: options.fallbackFlows, flows: options.flows}, nil
 	})
 	inboundRegistry := include.InboundRegistry()
 	registerSOCKSUDPRelayInbound(inboundRegistry)

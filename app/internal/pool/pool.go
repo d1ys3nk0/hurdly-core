@@ -47,6 +47,8 @@ type Snapshot struct {
 	State           State
 	Active, Reserve []Member
 	Complete        bool
+	ProbeCompleted  time.Time
+	ProbeFailures   uint64
 }
 type evaluator func(context.Context, *health.Route, health.Profile) (health.Decision, error)
 
@@ -60,6 +62,8 @@ func freshEvaluator(m *health.Monitor) evaluator {
 type Pool struct {
 	mu                   sync.RWMutex
 	snapshot             Snapshot
+	probeCompleted       time.Time
+	probeFailures        uint64
 	running              bool
 	udpEpoch             uint64
 	udpMu                sync.Mutex
@@ -76,6 +80,8 @@ func (p *Pool) Snapshot() Snapshot {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	s := p.snapshot
+	s.ProbeCompleted = p.probeCompleted
+	s.ProbeFailures = p.probeFailures
 	if s.State == "" {
 		s.State = Waiting
 	}
@@ -88,6 +94,24 @@ func (p *Pool) publish(s Snapshot) {
 	s.Generation = p.snapshot.Generation + 1
 	p.snapshot = s
 	p.mu.Unlock()
+}
+
+// RecordProbe records completed measurements without retaining provider identities or errors.
+func (p *Pool) RecordProbe(d health.Decision) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	completed := false
+	for _, target := range d.Results {
+		for _, measurement := range target {
+			completed = true
+			if !measurement.OK {
+				p.probeFailures++
+			}
+		}
+	}
+	if completed {
+		p.probeCompleted = time.Now()
+	}
 }
 
 // Round shares measurements among distinct pools in one survey wave.
@@ -240,6 +264,7 @@ func (p *Pool) survey(ctx context.Context, c Config, candidates []Candidate, eva
 			defer wg.Done()
 			for n := range jobs {
 				d, e := evaluate(ctx, n.Route, c.Profile)
+				p.RecordProbe(d)
 				var durations []time.Duration
 				if e == nil && d.Eligible {
 					for _, target := range d.Results {

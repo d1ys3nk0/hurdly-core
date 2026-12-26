@@ -16,6 +16,8 @@ import (
 
 type backend struct{}
 
+func (backend) Metrics(context.Context) (any, error) { return struct{}{}, nil }
+
 func (backend) Snapshot(context.Context) (management.Snapshot, error) {
 	return management.Snapshot{Running: true, Pools: []management.Pool{{Name: "test", Ready: true}}}, nil
 }
@@ -269,5 +271,25 @@ func TestEventsCredentialScope(t *testing.T) {
 	var event management.Event
 	if err = json.NewDecoder(res.Body).Decode(&event); err != nil || event.Type != "snapshot" {
 		t.Fatal(event, err)
+	}
+}
+
+func TestMetricsRequiresControlToken(t *testing.T) {
+	hub, _ := management.NewHub(1, 1)
+	handler, err := management.HandlerWithEvents("control", "events", backend{}, hub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		token string
+		want  int
+	}{{"", 401}, {"events", 401}, {"control", 200}} {
+		req := httptest.NewRequest("GET", "/v1/metrics", nil)
+		req.Header.Set("Authorization", "Bearer "+tc.token)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != tc.want {
+			t.Fatalf("token %q: got %d want %d", tc.token, rec.Code, tc.want)
+		}
 	}
 }

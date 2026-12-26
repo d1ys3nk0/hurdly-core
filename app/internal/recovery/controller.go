@@ -83,6 +83,7 @@ func recheck(ctx context.Context, p *pool.Pool, cfg pool.Config, bound []candida
 	wg.Wait()
 	close(results)
 	for r := range results {
+		p.RecordProbe(r.decision)
 		if r.err == nil {
 			decisions[r.id] = r.decision
 			valid[r.id] = true
