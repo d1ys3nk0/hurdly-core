@@ -70,13 +70,30 @@ func (d *portableDispatcher) NewConnection(ctx context.Context, conn net.Conn, m
 	if decision.Action == "proxy" && d.selectors != nil {
 		d.selectors.mu.RLock()
 		selector := d.selectors.values[decision.Pool]
-		d.selectors.mu.RUnlock()
+		var releaseGeneration func()
+		if selector != nil && d.selectors.generation != nil {
+			releaseGeneration, _ = d.selectors.generation.Acquire(func() { _ = conn.Close() })
+			if releaseGeneration == nil {
+				selector = nil
+			}
+		}
 		if selector == nil {
+			d.selectors.mu.RUnlock()
 			_ = N.CloseOnHandshakeFailure(conn, close, errors.New("route unavailable"))
 			return
 		}
-		candidate, release, err := selector.AcquireFlow(selection.Flow{Source: m.Source.Addr, Username: m.User, Destination: m.Destination.AddrString(), Port: m.Destination.Port})
+		candidate, releaseSelection, err := selector.AcquireFlow(selection.Flow{Source: m.Source.Addr, Username: m.User, Destination: m.Destination.AddrString(), Port: m.Destination.Port})
+		d.selectors.mu.RUnlock()
+		release := func() {
+			if releaseSelection != nil {
+				releaseSelection()
+			}
+			if releaseGeneration != nil {
+				releaseGeneration()
+			}
+		}
 		if err != nil {
+			release()
 			_ = N.CloseOnHandshakeFailure(conn, close, errors.New("route unavailable"))
 			return
 		}
@@ -154,13 +171,30 @@ allowed:
 		}
 		d.selectors.mu.RLock()
 		selector := d.selectors.values[decision.Pool]
-		d.selectors.mu.RUnlock()
+		var releaseGeneration func()
+		if selector != nil && d.selectors.generation != nil {
+			releaseGeneration, _ = d.selectors.generation.Acquire(func() { _ = conn.Close() })
+			if releaseGeneration == nil {
+				selector = nil
+			}
+		}
 		if selector == nil {
+			d.selectors.mu.RUnlock()
 			_ = N.CloseOnHandshakeFailure(conn, close, errors.New("route unavailable"))
 			return
 		}
-		candidate, release, err := selector.AcquireFlow(selection.Flow{Source: m.Source.Addr, Username: m.User, Destination: m.Destination.AddrString(), Port: m.Destination.Port, UDP: true})
+		candidate, releaseSelection, err := selector.AcquireFlow(selection.Flow{Source: m.Source.Addr, Username: m.User, Destination: m.Destination.AddrString(), Port: m.Destination.Port, UDP: true})
+		d.selectors.mu.RUnlock()
+		release := func() {
+			if releaseSelection != nil {
+				releaseSelection()
+			}
+			if releaseGeneration != nil {
+				releaseGeneration()
+			}
+		}
 		if err != nil {
+			release()
 			_ = N.CloseOnHandshakeFailure(conn, close, errors.New("route unavailable"))
 			return
 		}
@@ -244,8 +278,9 @@ func ValidatePortable(c *config.Config) error {
 
 // PortableOptions injects a live policy decider and observes outbound handoffs.
 type selectorRegistry struct {
-	mu     sync.RWMutex
-	values map[string]*selection.Selector
+	mu         sync.RWMutex
+	values     map[string]*selection.Selector
+	generation *flowGeneration
 }
 
 type PortableOptions struct {

@@ -266,3 +266,37 @@ func (s *Selector) weighted(members []pool.Member) (string, error) {
 	s.credits[best] -= total
 	return best, nil
 }
+
+// InheritState preserves manual pins and sticky assignments across a candidate
+// generation replacement. The caller must fence new selections on old until
+// publication. Existing flow loads belong to the old generation.
+func (s *Selector) InheritState(old *Selector) error {
+	if old == nil || old == s {
+		return errors.New("invalid prior selector")
+	}
+	old.mu.Lock()
+	mode, current := old.mode, old.current
+	sticky := old.sticky
+	if sticky.entries != nil {
+		sticky.entries = make(map[string]assignment, len(old.sticky.entries))
+		for key, value := range old.sticky.entries {
+			sticky.entries[key] = value
+		}
+	}
+	old.mu.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if mode != s.mode {
+		return errors.New("incompatible selection mode")
+	}
+	if mode == "sticky" {
+		if sticky.key != s.sticky.key || sticky.strict != s.sticky.strict || sticky.ttl != s.sticky.ttl || sticky.limit != s.sticky.limit {
+			return errors.New("incompatible sticky configuration")
+		}
+		s.sticky.entries = sticky.entries
+	}
+	if mode == "manual" {
+		s.current = current
+	}
+	return nil
+}
