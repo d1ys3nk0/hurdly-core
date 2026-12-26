@@ -236,7 +236,35 @@ func TestDelayedUDPProbeDoesNotDelayTCPAdmission(t *testing.T) {
 	if err != nil || string(body) != "ok" {
 		t.Fatalf("TCP response %q: %v", body, err)
 	}
-
+	deadline = time.Now().Add(time.Second)
+	for fixture.Associations.Load() < 1 {
+		if time.Now().After(deadline) {
+			t.Fatal("initial UDP probe did not start")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	before := fixture.Associations.Load()
+	start := time.Now()
+	if err := rt.Resurvey(context.Background(), "p"); err != nil {
+		t.Fatal(err)
+	}
+	if time.Since(start) > time.Second {
+		t.Fatal("resurvey waited for delayed UDP")
+	}
+	deadline = time.Now().Add(time.Second)
+	for fixture.Associations.Load() <= before {
+		if time.Now().After(deadline) {
+			t.Fatal("resurvey UDP probe did not survive operation return")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	done := make(chan struct{})
+	go func() { _ = rt.Close(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("runtime did not cancel and join UDP probes")
+	}
 }
 
 func TestPoolCloseUDPCancelsAndJoinsPendingProbe(t *testing.T) {
