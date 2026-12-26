@@ -1,0 +1,10 @@
+{
+  "sources": [{"name": "mounted", "path": "secrets/nodes.json"}],
+  "health_profiles": [{"name": "standard", "rounds": 3, "successes": 2}],
+  "pools": [{"name": "gateway", "sources": ["mounted"], "health_profile": "standard"}],
+  "policies": [{"name": "gateway"}],
+  "listeners": [
+    {"name": "http", "type": "http", "listen": "0.0.0.0:8080", "pool": "gateway", "policy": "gateway"},
+    {"name": "socks", "type": "socks5", "listen": "0.0.0.0:1080", "pool": "gateway", "policy": "gateway", "udp": true}
+  ]
+}

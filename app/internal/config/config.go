@@ -1,0 +1,225 @@
+// Package config loads the portable Hurdly configuration. It does not activate it.
+package config
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"strconv"
+)
+
+const maxSize = 1 << 20
+
+type Source struct {
+	Name string `json:"name"`
+	Path string `json:"path"`
+}
+type HealthProfile struct {
+	Name      string `json:"name"`
+	Rounds    int    `json:"rounds"`
+	Successes int    `json:"successes"`
+}
+type Pool struct {
+	Name          string   `json:"name"`
+	Sources       []string `json:"sources"`
+	HealthProfile string   `json:"health_profile"`
+	Affinity      string   `json:"affinity,omitempty"`
+}
+type Policy struct {
+	Name       string `json:"name"`
+	KillSwitch *bool  `json:"kill_switch,omitempty"`
+	Fallback   string `json:"fallback,omitempty"`
+}
+
+func (p Policy) KillSwitchEnabled() bool { return p.KillSwitch == nil || *p.KillSwitch }
+
+type Listener struct {
+	Name           string `json:"name"`
+	Type           string `json:"type"`
+	Listen         string `json:"listen"`
+	Pool           string `json:"pool"`
+	Policy         string `json:"policy"`
+	Authentication bool   `json:"authentication,omitempty"`
+	UDP            bool   `json:"udp,omitempty"`
+}
+type Config struct {
+	Sources        []Source        `json:"sources"`
+	HealthProfiles []HealthProfile `json:"health_profiles"`
+	Pools          []Pool          `json:"pools"`
+	Policies       []Policy        `json:"policies"`
+	Listeners      []Listener      `json:"listeners"`
+}
+
+// Load bounds input, rejects malformed or ambiguous JSON and resolves source paths
+// against the configuration file's directory. Diagnostics never include input values.
+func Load(path string) (*Config, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, errors.New("cannot open configuration")
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxSize+1))
+	if err != nil || len(data) > maxSize {
+		return nil, errors.New("cannot read configuration or size limit exceeded")
+	}
+	d := json.NewDecoder(bytes.NewReader(data))
+	if err := scan(d, 0); err != nil {
+		return nil, errors.New("invalid or ambiguous JSON")
+	}
+	if _, err := d.Token(); err != io.EOF {
+		return nil, errors.New("invalid or trailing JSON")
+	}
+	d = json.NewDecoder(bytes.NewReader(data))
+	d.DisallowUnknownFields()
+	var c Config
+	if err := d.Decode(&c); err != nil {
+		return nil, errors.New("invalid configuration fields")
+	}
+	if err := c.validate(); err != nil {
+		return nil, err
+	}
+	dir, err := filepath.Abs(filepath.Dir(path))
+	if err != nil {
+		return nil, errors.New("cannot resolve configuration directory")
+	}
+	for i := range c.Sources {
+		if !filepath.IsAbs(c.Sources[i].Path) {
+			c.Sources[i].Path = filepath.Join(dir, c.Sources[i].Path)
+		}
+	}
+	return &c, nil
+}
+
+func scan(d *json.Decoder, depth int) error {
+	if depth > 64 {
+		return errors.New("depth")
+	}
+	t, err := d.Token()
+	if err != nil {
+		return err
+	}
+	delim, ok := t.(json.Delim)
+	if !ok {
+		return nil
+	}
+	switch delim {
+	case '{':
+		seen := map[string]bool{}
+		for d.More() {
+			k, err := d.Token()
+			if err != nil {
+				return err
+			}
+			key, ok := k.(string)
+			if !ok || seen[key] {
+				return errors.New("duplicate")
+			}
+			seen[key] = true
+			if err := scan(d, depth+1); err != nil {
+				return err
+			}
+		}
+		_, err = d.Token()
+		return err
+	case '[':
+		for d.More() {
+			if err := scan(d, depth+1); err != nil {
+				return err
+			}
+		}
+		_, err = d.Token()
+		return err
+	default:
+		return errors.New("delimiter")
+	}
+}
+
+func (c *Config) validate() error {
+	invalid := func(section string) error { return fmt.Errorf("invalid %s configuration", section) }
+	sources := map[string]bool{}
+	profiles := map[string]bool{}
+	pools := map[string]Pool{}
+	policies := map[string]bool{}
+	names := map[string]bool{}
+	addresses := map[string]bool{}
+	for _, s := range c.Sources {
+		if s.Name == "" || s.Path == "" || sources[s.Name] {
+			return invalid("source")
+		}
+		sources[s.Name] = true
+	}
+	for _, h := range c.HealthProfiles {
+		if h.Name == "" || profiles[h.Name] || h.Rounds < 1 || h.Successes < 1 || h.Successes > h.Rounds {
+			return invalid("health profile")
+		}
+		profiles[h.Name] = true
+	}
+	for _, p := range c.Pools {
+		if p.Name == "" || pools[p.Name].Name != "" || !profiles[p.HealthProfile] || len(p.Sources) == 0 {
+			return invalid("pool")
+		}
+		seen := map[string]bool{}
+		for _, s := range p.Sources {
+			if !sources[s] || seen[s] {
+				return invalid("pool source reference")
+			}
+			seen[s] = true
+		}
+		switch p.Affinity {
+		case "", "source-ip", "username", "destination", "source-ip-destination":
+		default:
+			return invalid("affinity")
+		}
+		pools[p.Name] = p
+	}
+	for _, p := range c.Policies {
+		if p.Name == "" || policies[p.Name] {
+			return invalid("policy")
+		}
+		if p.Fallback != "" && p.Fallback != "block" && p.Fallback != "direct" {
+			return invalid("fallback")
+		}
+		if p.Fallback == "direct" && p.KillSwitchEnabled() {
+			return invalid("fallback")
+		}
+		policies[p.Name] = true
+	}
+	for _, l := range c.Listeners {
+		p, ok := pools[l.Pool]
+		if l.Name == "" || names[l.Name] || !ok || !policies[l.Policy] {
+			return invalid("listener reference")
+		}
+		names[l.Name] = true
+		if l.Type != "http" && l.Type != "socks5" && l.Type != "tun" {
+			return invalid("listener type")
+		}
+		if l.UDP && l.Type != "socks5" && l.Type != "tun" {
+			return invalid("listener UDP")
+		}
+		if p.Affinity == "username" && !l.Authentication {
+			return invalid("listener authentication")
+		}
+		if l.Type != "tun" {
+			host, port, err := net.SplitHostPort(l.Listen)
+			n, e := strconv.Atoi(port)
+			if err != nil || host == "" || e != nil || n < 1 || n > 65535 {
+				return invalid("listener address")
+			}
+			if addresses[l.Listen] {
+				return invalid("duplicate listener")
+			}
+			addresses[l.Listen] = true
+		} else if l.Listen != "" {
+			return invalid("TUN listener")
+		}
+	}
+	if len(c.Listeners) == 0 {
+		return invalid("listeners")
+	}
+	return nil
+}

@@ -7,6 +7,7 @@ import (
 	"os/signal"
 	"syscall"
 
+	"github.com/d1ys3nk0/hurdly/app/internal/config"
 	"github.com/d1ys3nk0/hurdly/app/internal/engine"
 )
 
@@ -18,8 +19,16 @@ func main() {
 		fmt.Println(version)
 		return
 	}
+	if len(os.Args) == 3 && os.Args[1] == "check" {
+		if _, err := config.Load(os.Args[2]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Println("configuration valid")
+		return
+	}
 	if len(os.Args) != 3 || os.Args[1] != "run" {
-		fmt.Fprintln(os.Stderr, "usage: hurdly version | hurdly run CONFIG.json")
+		fmt.Fprintln(os.Stderr, "usage: hurdly version | hurdly run CONFIG.json | hurdly check CONFIG.json")
 		os.Exit(2)
 	}
 	if err := run(os.Args[2]); err != nil {

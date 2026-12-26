@@ -1,0 +1,13 @@
+{
+  "sources": [{"name": "shared", "path": "nodes.json"}],
+  "health_profiles": [{"name": "standard", "rounds": 3, "successes": 2}],
+  "pools": [
+    {"name": "desktop", "sources": ["shared"], "health_profile": "standard"},
+    {"name": "gateway", "sources": ["shared"], "health_profile": "standard"}
+  ],
+  "policies": [{"name": "desktop"}, {"name": "gateway"}],
+  "listeners": [
+    {"name": "tun", "type": "tun", "pool": "desktop", "policy": "desktop", "udp": true},
+    {"name": "proxy", "type": "socks5", "listen": "127.0.0.1:1080", "pool": "gateway", "policy": "gateway", "udp": true}
+  ]
+}
