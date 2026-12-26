@@ -321,6 +321,7 @@ func TestRealHealthMultiRoundMedianRanking(t *testing.T) {
 
 func TestBoundBatchSharesFreshMeasurementsAcrossPools(t *testing.T) {
 	var hits [2]atomic.Int32
+	var failing atomic.Bool
 	proxy := func(i int) *httptest.Server {
 		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Method != "CONNECT" {
@@ -337,7 +338,11 @@ func TestBoundBatchSharesFreshMeasurementsAcrossPools(t *testing.T) {
 			req, e := http.ReadRequest(bufio.NewReader(b))
 			if e == nil {
 				req.Body.Close()
-				fmt.Fprint(c, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx")
+				status := "200 OK"
+				if failing.Load() {
+					status = "503 Unavailable"
+				}
+				fmt.Fprintf(c, "HTTP/1.1 %s\r\nContent-Length: 1\r\n\r\nx", status)
 			}
 		}))
 	}
@@ -360,9 +365,10 @@ func TestBoundBatchSharesFreshMeasurementsAcrossPools(t *testing.T) {
 	cfg2 := cfg
 	cfg2.Profile.Successes = 3
 	var p1, p2 Pool
+	wave := new(Round)
 	done := make(chan error, 2)
-	go func() { done <- p1.Survey(context.Background(), cfg, candidates) }()
-	go func() { done <- p2.Survey(context.Background(), cfg2, candidates) }()
+	go func() { done <- p1.SurveyRound(context.Background(), cfg, candidates, wave) }()
+	go func() { done <- p2.SurveyRound(context.Background(), cfg2, candidates, wave) }()
 	for i := 0; i < 2; i++ {
 		if err := <-done; err != nil {
 			t.Fatal(err)
@@ -371,6 +377,17 @@ func TestBoundBatchSharesFreshMeasurementsAcrossPools(t *testing.T) {
 	if p1.Snapshot().State != Ready || p2.Snapshot().State != Ready || hits[0].Load() != 3 || hits[1].Load() != 3 {
 		t.Fatalf("pool states %+v %+v hits %d %d", p1.Snapshot(), p2.Snapshot(), hits[0].Load(), hits[1].Load())
 	}
+	if err := p1.SurveyRound(context.Background(), cfg, candidates, wave); err == nil {
+		t.Fatal("pool reused wave")
+	}
+	failing.Store(true)
+	if err := p1.Survey(context.Background(), cfg, candidates); err != nil {
+		t.Fatal(err)
+	}
+	if s := p1.Snapshot(); s.State != Degraded || len(s.Active) != 0 || hits[0].Load() != 6 || hits[1].Load() != 6 {
+		t.Fatalf("repeat admitted stale success: %+v hits %d %d", s, hits[0].Load(), hits[1].Load())
+	}
+	failing.Store(false)
 	if err := batch.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -385,7 +402,7 @@ func TestBoundBatchSharesFreshMeasurementsAcrossPools(t *testing.T) {
 	if err := p1.Survey(context.Background(), cfg, second.Candidates()); err != nil {
 		t.Fatal(err)
 	}
-	if hits[0].Load() != 6 || hits[1].Load() != 6 {
+	if hits[0].Load() != 9 || hits[1].Load() != 9 {
 		t.Fatalf("old batch reused: %d %d", hits[0].Load(), hits[1].Load())
 	}
 }

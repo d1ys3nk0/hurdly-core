@@ -33,7 +33,6 @@ type Batch struct {
 	mu         sync.RWMutex
 	box        *box.Box
 	candidates []Candidate
-	monitor    health.Monitor
 }
 
 func (b *Batch) Candidates() []Candidate {
@@ -52,9 +51,9 @@ func (b *Batch) Close() error {
 	return err
 }
 
-// Evaluate shares only measurements taken in this batch. The per-candidate gate
+// Evaluate shares measurements only through the caller-owned wave monitor. The per-candidate gate
 // coalesces identical rounds without serializing unrelated candidates.
-func (c Candidate) Evaluate(ctx context.Context, p health.Profile) (health.Decision, error) {
+func (c Candidate) Evaluate(ctx context.Context, p health.Profile, monitor *health.Monitor) (health.Decision, error) {
 	if c.batch == nil || c.route == nil || c.gate == nil {
 		return health.Decision{}, errors.New("invalid candidate")
 	}
@@ -69,7 +68,7 @@ func (c Candidate) Evaluate(ctx context.Context, p health.Profile) (health.Decis
 	if c.batch.box == nil {
 		return health.Decision{}, errors.New("candidate batch closed")
 	}
-	return c.batch.monitor.Evaluate(ctx, c.route, p, 24*time.Hour)
+	return monitor.Evaluate(ctx, c.route, p, 24*time.Hour)
 }
 
 // Open reports whether this candidate's batch is available for qualification.

@@ -73,9 +73,40 @@ func (p *Pool) Snapshot() Snapshot {
 }
 func (p *Pool) publish(s Snapshot) { p.mu.Lock(); p.snapshot = s; p.mu.Unlock() }
 
+// Round shares measurements among distinct pools in one survey wave.
+type Round struct {
+	mu      sync.Mutex
+	pools   map[*Pool]bool
+	monitor health.Monitor
+}
+
+func (r *Round) claim(p *Pool) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.pools == nil {
+		r.pools = make(map[*Pool]bool)
+	}
+	if r.pools[p] || len(r.pools) >= 4096 {
+		return errors.New("pool already surveyed in round")
+	}
+	r.pools[p] = true
+	return nil
+}
+
 // Survey is synchronous; callers may run different pools concurrently. Each invocation
 // retains still-present, previously qualified members during a repeat survey.
 func (p *Pool) Survey(ctx context.Context, c Config, bound []candidateroute.Candidate) error {
+	return p.SurveyRound(ctx, c, bound, new(Round))
+}
+
+// SurveyRound allows distinct pools to share fresh measurements in one wave.
+func (p *Pool) SurveyRound(ctx context.Context, c Config, bound []candidateroute.Candidate, round *Round) error {
+	if round == nil {
+		return errors.New("missing round")
+	}
+	if err := round.claim(p); err != nil {
+		return err
+	}
 	candidates := make([]Candidate, len(bound))
 	lookup := make(map[*health.Route]candidateroute.Candidate, len(bound))
 	for i, b := range bound {
@@ -86,7 +117,7 @@ func (p *Pool) Survey(ctx context.Context, c Config, bound []candidateroute.Cand
 		lookup[b.Route()] = b
 	}
 	return p.survey(ctx, c, candidates, func(ctx context.Context, r *health.Route, profile health.Profile) (health.Decision, error) {
-		return lookup[r].Evaluate(ctx, profile)
+		return lookup[r].Evaluate(ctx, profile, &round.monitor)
 	})
 }
 
