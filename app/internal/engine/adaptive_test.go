@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"testing"
@@ -25,6 +26,10 @@ func TestPortableLeastConnectionsTracksOpenStreams(t *testing.T) {
 				return
 			}
 			defer c.Close()
+			if r.Host == "fail.test:80" {
+				fmt.Fprint(c, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+				return
+			}
 			fmt.Fprint(c, "HTTP/1.1 200 Connection Established\r\n\r\n")
 			req, e := http.ReadRequest(bufio.NewReader(b))
 			if e != nil {
@@ -78,8 +83,14 @@ func TestPortableLeastConnectionsTracksOpenStreams(t *testing.T) {
 		if e != nil {
 			t.Fatal(e)
 		}
-		fmt.Fprint(c, "GET http://example.test/hold HTTP/1.1\r\nHost: example.test\r\n\r\n")
-		resp, e := http.ReadResponse(bufio.NewReader(c), nil)
+		fmt.Fprint(c, "CONNECT example.test:80 HTTP/1.1\r\nHost: example.test:80\r\n\r\n")
+		reader := bufio.NewReader(c)
+		tunnel, e := http.ReadResponse(reader, nil)
+		if e != nil || tunnel.StatusCode != 200 {
+			t.Fatalf("CONNECT: %v", e)
+		}
+		fmt.Fprint(c, "GET /hold HTTP/1.1\r\nHost: example.test\r\n\r\n")
+		resp, e := http.ReadResponse(reader, nil)
 		if e != nil {
 			t.Fatal(e)
 		}
@@ -107,5 +118,53 @@ func TestPortableLeastConnectionsTracksOpenStreams(t *testing.T) {
 	defer c3.Close()
 	if id3 != id1 {
 		t.Fatal("closed stream load was retained")
+	}
+	c3.Close()
+	time.Sleep(100 * time.Millisecond)
+	failed, err := net.DialTimeout("tcp", addr, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fmt.Fprint(failed, "CONNECT fail.test:80 HTTP/1.1\r\nHost: fail.test:80\r\n\r\n")
+	failed.SetReadDeadline(time.Now().Add(time.Second))
+	_, _ = http.ReadResponse(bufio.NewReader(failed), nil)
+	failed.Close()
+	select {
+	case id := <-events:
+		if id != id1 {
+			t.Fatal("failure used unexpected exit")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("missing failed dial selection")
+	}
+	c4, id4 := open()
+	if id4 != id1 {
+		t.Fatal("dial failure retained load")
+	}
+	c4.Close()
+	time.Sleep(100 * time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://example.test/hold", nil)
+	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(&url.URL{Scheme: "http", Host: addr}), DisableKeepAlives: true}}
+	resp, err := client.Do(req)
+	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	select {
+	case id := <-events:
+		if id != id1 {
+			t.Fatal("cancelled flow used unexpected exit")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("missing cancelled flow selection")
+	}
+	cancel()
+	resp.Body.Close()
+	time.Sleep(100 * time.Millisecond)
+	c5, id5 := open()
+	defer c5.Close()
+	if id5 != id1 {
+		t.Fatal("cancelled flow retained load")
 	}
 }
