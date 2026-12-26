@@ -365,3 +365,55 @@ func TestPortableRuntimeFastestRespondsToNewMeasurements(t *testing.T) {
 		t.Fatal("fastest selection did not change after measured latency shift")
 	}
 }
+
+func TestPortableDirectWhileSourceLoading(t *testing.T) {
+	stalled, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stalled.Close()
+	entered, release := make(chan struct{}), make(chan struct{})
+	go func() {
+		c, e := stalled.Accept()
+		if e != nil {
+			return
+		}
+		defer c.Close()
+		close(entered)
+		<-release
+	}()
+	defer close(release)
+	path := filepath.Join(t.TempDir(), "source")
+	if err = os.WriteFile(path, []byte("https://"+stalled.Addr().String()), 0600); err != nil {
+		t.Fatal(err)
+	}
+	dst := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, "direct") }))
+	defer dst.Close()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := l.Addr().String()
+	l.Close()
+	cfg := &config.Config{Sources: []config.Source{{Name: "s", Path: path}}, HealthProfiles: []config.HealthProfile{{Name: "h", Rounds: 1, Successes: 1, Targets: []config.HealthTarget{{URL: "http://example.test/", Bytes: 1}}}}, Pools: []config.Pool{{Name: "p", Sources: []string{"s"}, HealthProfile: "h"}}, Policies: []config.Policy{{Name: "r", DefaultAction: "direct"}}, Listeners: []config.Listener{{Name: "l", Type: "http", Listen: addr, Pool: "p", Policy: "r", AllowedSources: []string{"127.0.0.0/8"}}}}
+	rt, err := engine.StartPortableRuntime(context.Background(), cfg, engine.PortableOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("source request did not start")
+	}
+	client := http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(&url.URL{Scheme: "http", Host: addr})}, Timeout: time.Second}
+	resp, err := client.Get(dst.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if string(body) != "direct" {
+		t.Fatalf("response %q", body)
+	}
+}

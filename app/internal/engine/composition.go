@@ -24,6 +24,7 @@ type runtimePool struct {
 
 // PortableRuntime retains bound candidate engines for the lifetime of client flows.
 type PortableRuntime struct {
+	mu             sync.RWMutex
 	instance       *box.Box
 	batch          *candidateroute.Batch
 	pools          map[string]*runtimePool
@@ -34,18 +35,34 @@ type PortableRuntime struct {
 	surveys        sync.WaitGroup
 }
 
-// StartPortableRuntime imports configured sources and freshly qualifies each pool before serving.
+// StartPortableRuntime starts listeners before loading source data.
 func StartPortableRuntime(ctx context.Context, c *config.Config, options PortableOptions) (*PortableRuntime, error) {
 	if err := ValidatePortable(c); err != nil {
 		return nil, err
 	}
+	registry := &selectorRegistry{values: map[string]*selection.Selector{}}
+	instance, err := startPortable(ctx, c, nil, registry, options)
+	if err != nil {
+		return nil, err
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	r := &PortableRuntime{instance: instance, cancel: cancel, pools: map[string]*runtimePool{}}
+	for _, p := range c.Pools {
+		r.pools[p.Name] = &runtimePool{pool: new(pool.Pool)}
+	}
+	r.surveys.Add(1)
+	go func() { defer r.surveys.Done(); r.prepare(runCtx, c, registry) }()
+	return r, nil
+}
+
+func (r *PortableRuntime) prepare(ctx context.Context, c *config.Config, registry *selectorRegistry) {
 	// Import sources independently so a broken provider does not disable other pools.
 	var nodes []source.Candidate
 	index := map[string]int{}
 	failures := 0
 	for _, configured := range c.Sources {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return
 		}
 		inputs, err := sourcestate.InputsFromConfig([]config.Source{configured})
 		if err != nil {
@@ -67,11 +84,14 @@ func StartPortableRuntime(ctx context.Context, c *config.Config, options Portabl
 		}
 	}
 	if len(nodes) == 0 {
-		return startUnavailable(ctx, c, options, failures)
+		r.mu.Lock()
+		r.sourceFailures = failures
+		r.mu.Unlock()
+		return
 	}
 	batch, err := candidateroute.New(ctx, nodes)
 	if err != nil {
-		return nil, err
+		return
 	}
 	success := false
 	defer func() {
@@ -88,7 +108,7 @@ func StartPortableRuntime(ctx context.Context, c *config.Config, options Portabl
 	for _, v := range c.HealthProfiles {
 		profiles[v.Name] = v
 	}
-	r := &PortableRuntime{batch: batch, pools: map[string]*runtimePool{}, sourceFailures: failures}
+	prepared := map[string]*runtimePool{}
 	selectors := map[string]*selection.Selector{}
 	for _, pc := range c.Pools {
 		names := map[string]bool{}
@@ -106,7 +126,7 @@ func StartPortableRuntime(ctx context.Context, c *config.Config, options Portabl
 		}
 		hp, ok := profiles[pc.HealthProfile]
 		if !ok {
-			return nil, errors.New("missing pool profile")
+			return
 		}
 		p := new(pool.Pool)
 		cfg := pool.Config{Minimum: 1, ActiveLimit: 5, Parallel: 4, SurveyTimeout: 15 * time.Minute, Profile: hp.Profile()}
@@ -116,45 +136,43 @@ func StartPortableRuntime(ctx context.Context, c *config.Config, options Portabl
 		}
 		sel, err := selection.New(mode, p, members)
 		if err != nil {
-			return nil, err
+			return
 		}
-		r.pools[pc.Name] = &runtimePool{pool: p, cfg: cfg, candidates: members, selector: sel}
+		prepared[pc.Name] = &runtimePool{pool: p, cfg: cfg, candidates: members, selector: sel}
 		selectors[pc.Name] = sel
 	}
-	r.instance, err = startPortable(ctx, c, nil, selectors, options)
-	if err != nil {
-		return nil, err
+	if ctx.Err() != nil {
+		return
 	}
-	runCtx, cancel := context.WithCancel(ctx)
-	r.cancel = cancel
-	for _, rp := range r.pools {
-		r.surveys.Add(1)
-		go func(p *runtimePool) { defer r.surveys.Done(); _ = p.pool.Survey(runCtx, p.cfg, p.candidates) }(rp)
-	}
+	r.mu.Lock()
+	r.batch = batch
+	r.sourceFailures = failures
+	r.pools = prepared
+	registry.mu.Lock()
+	registry.values = selectors
+	registry.mu.Unlock()
+	r.mu.Unlock()
 	success = true
-	return r, nil
-}
-
-// startUnavailable keeps explicit direct and block rules available while every
-// proxy pool remains closed when source input cannot be imported.
-func startUnavailable(ctx context.Context, c *config.Config, options PortableOptions, failures int) (*PortableRuntime, error) {
-	instance, err := startPortable(ctx, c, nil, map[string]*selection.Selector{}, options)
-	if err != nil {
-		return nil, err
+	var wg sync.WaitGroup
+	for _, rp := range prepared {
+		wg.Add(1)
+		go func(p *runtimePool) { defer wg.Done(); _ = p.pool.Survey(ctx, p.cfg, p.candidates) }(rp)
 	}
-	pools := make(map[string]*runtimePool, len(c.Pools))
-	for _, configured := range c.Pools {
-		pools[configured.Name] = &runtimePool{pool: new(pool.Pool)}
-	}
-	return &PortableRuntime{instance: instance, pools: pools, sourceFailures: failures}, nil
+	wg.Wait()
 }
 
 // SourceFailures counts inputs unavailable at startup without exposing source values.
-func (r *PortableRuntime) SourceFailures() int { return r.sourceFailures }
+func (r *PortableRuntime) SourceFailures() int {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.sourceFailures
+}
 
 // Snapshot returns the latest qualification state for one configured pool.
 func (r *PortableRuntime) Snapshot(name string) (pool.Snapshot, error) {
+	r.mu.RLock()
 	p := r.pools[name]
+	r.mu.RUnlock()
 	if p == nil {
 		return pool.Snapshot{}, errors.New("unknown or unavailable pool")
 	}
@@ -163,7 +181,9 @@ func (r *PortableRuntime) Snapshot(name string) (pool.Snapshot, error) {
 
 // Pin freshly verifies the requested member before changing a manual pool.
 func (r *PortableRuntime) Pin(ctx context.Context, poolName, id string) error {
+	r.mu.RLock()
 	p := r.pools[poolName]
+	r.mu.RUnlock()
 	if p == nil || p.selector == nil {
 		return errors.New("unknown or unavailable pool")
 	}
@@ -172,7 +192,9 @@ func (r *PortableRuntime) Pin(ctx context.Context, poolName, id string) error {
 
 // Resurvey refreshes a pool's measurements using its original bound routes.
 func (r *PortableRuntime) Resurvey(ctx context.Context, name string) error {
+	r.mu.RLock()
 	p := r.pools[name]
+	r.mu.RUnlock()
 	if p == nil || p.selector == nil {
 		return errors.New("unknown or unavailable pool")
 	}
@@ -180,11 +202,11 @@ func (r *PortableRuntime) Resurvey(ctx context.Context, name string) error {
 }
 func (r *PortableRuntime) Close() error {
 	r.once.Do(func() {
-		r.closeErr = r.instance.Close()
 		if r.cancel != nil {
 			r.cancel()
 		}
 		r.surveys.Wait()
+		r.closeErr = r.instance.Close()
 		if r.batch != nil {
 			if err := r.batch.Close(); r.closeErr == nil {
 				r.closeErr = err

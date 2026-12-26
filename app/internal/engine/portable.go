@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"sort"
 	"strconv"
+	"sync"
 
 	"github.com/d1ys3nk0/hurdly/app/internal/config"
 	"github.com/d1ys3nk0/hurdly/app/internal/routing"
@@ -28,7 +29,7 @@ import (
 type portableDispatcher struct {
 	outbound.Adapter
 	router       routing.Decider
-	selectors    map[string]*selection.Selector
+	selectors    *selectorRegistry
 	onSelected   func(routing.Decision, string)
 	out          adapter.OutboundManager
 	connections  adapter.ConnectionManager
@@ -65,7 +66,9 @@ func (d *portableDispatcher) NewConnection(ctx context.Context, conn net.Conn, m
 		return
 	}
 	if decision.Action == "proxy" && d.selectors != nil {
-		selector := d.selectors[decision.Pool]
+		d.selectors.mu.RLock()
+		selector := d.selectors.values[decision.Pool]
+		d.selectors.mu.RUnlock()
 		if selector == nil {
 			_ = N.CloseOnHandshakeFailure(conn, close, errors.New("route unavailable"))
 			return
@@ -154,6 +157,11 @@ func ValidatePortable(c *config.Config) error {
 }
 
 // PortableOptions injects a live policy decider and observes outbound handoffs.
+type selectorRegistry struct {
+	mu     sync.RWMutex
+	values map[string]*selection.Selector
+}
+
 type PortableOptions struct {
 	Decider    routing.Decider
 	OnSelected func(routing.Decision, string)
@@ -164,7 +172,7 @@ func StartPortable(ctx context.Context, c *config.Config, poolExits map[string]j
 	return startPortable(ctx, c, poolExits, nil, PortableOptions{})
 }
 
-func startPortable(ctx context.Context, c *config.Config, poolExits map[string]json.RawMessage, selectors map[string]*selection.Selector, options PortableOptions) (*box.Box, error) {
+func startPortable(ctx context.Context, c *config.Config, poolExits map[string]json.RawMessage, selectors *selectorRegistry, options PortableOptions) (*box.Box, error) {
 	if err := ValidatePortable(c); err != nil {
 		return nil, err
 	}
