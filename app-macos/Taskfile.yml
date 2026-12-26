@@ -1,0 +1,13 @@
+---
+
+version: '3'
+
+tasks:
+  build:
+    desc: Build an unsigned package (set HURDLY_BINARY and optionally VERSION)
+    cmds:
+      - ./build.sh
+  check:
+    desc: Check companion and package metadata without installing
+    cmds:
+      - ./test.sh
