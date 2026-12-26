@@ -17,10 +17,11 @@ import (
 )
 
 type runtimePool struct {
-	pool       *pool.Pool
-	cfg        pool.Config
-	candidates []candidateroute.Candidate
-	selector   *selection.Selector
+	pool         *pool.Pool
+	cfg          pool.Config
+	candidates   []candidateroute.Candidate
+	selector     *selection.Selector
+	recoveryDone chan struct{}
 }
 
 // PortableRuntime retains bound candidate engines for the lifetime of client flows.
@@ -70,8 +71,16 @@ func startPortableRuntimeWithRecoveryInterval(ctx context.Context, c *config.Con
 	for _, p := range c.Pools {
 		r.pools[p.Name] = &runtimePool{pool: new(pool.Pool)}
 	}
+	r.generationMu.Lock()
 	r.surveys.Add(1)
-	go func() { defer r.surveys.Done(); r.prepare(runCtx, c, registry) }()
+	go func() {
+		defer r.surveys.Done()
+		r.prepare(runCtx, c, registry)
+		r.generationMu.Unlock()
+		if r.statePath != "" && runCtx.Err() == nil {
+			r.runSourceRefresh(runCtx)
+		}
+	}()
 	return r, nil
 }
 
@@ -86,9 +95,6 @@ func (r *PortableRuntime) prepare(ctx context.Context, c *config.Config, registr
 	if path := r.statePath; path != "" {
 		nodes, failures := loadSourceSnapshot(ctx, c.Sources, path, source.Options{})
 		r.prepareCandidates(ctx, c, registry, nodes, failures)
-		if ctx.Err() == nil {
-			r.runSourceRefresh(ctx)
-		}
 		return
 	}
 	type result struct {
@@ -175,8 +181,13 @@ func (r *PortableRuntime) prepareCandidates(ctx context.Context, c *config.Confi
 			if ctx.Err() != nil || p.pool.Snapshot().Generation == 0 {
 				return
 			}
+			p.recoveryDone = make(chan struct{})
 			r.recoveries.Add(1)
-			go func() { defer r.recoveries.Done(); runPoolRecovery(generationCtx, p, r.recoveryInterval) }()
+			go func() {
+				defer r.recoveries.Done()
+				defer close(p.recoveryDone)
+				runPoolRecovery(generationCtx, p, r.recoveryInterval)
+			}()
 		}(rp)
 	}
 	wg.Wait()

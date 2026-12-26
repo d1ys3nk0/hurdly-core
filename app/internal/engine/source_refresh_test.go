@@ -332,3 +332,64 @@ func TestRefreshDrainsHeldTCPFlow(t *testing.T) {
 		t.Fatalf("new flow lost: %q %v", line, err)
 	}
 }
+
+func TestCloseUnblocksRefreshWaitingForInitialSurvey(t *testing.T) {
+	started, release := make(chan struct{}, 1), make(chan struct{})
+	exit := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		c, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		fmt.Fprint(c, "HTTP/1.1 200 Connection Established\r\n\r\n")
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-release
+	}))
+	defer exit.Close()
+	defer close(release)
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "source")
+	if err := os.WriteFile(path, []byte(exit.URL), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HURDLY_SOURCE_STATE_FILE", filepath.Join(dir, "state"))
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := listener.Addr().String()
+	listener.Close()
+	cfg := &config.Config{Sources: []config.Source{{Name: "s", Path: path}}, HealthProfiles: []config.HealthProfile{{Name: "h", Rounds: 1, Successes: 1, Targets: []config.HealthTarget{{URL: "http://example.test/", Bytes: 1, TimeoutMS: 10000}}}}, Pools: []config.Pool{{Name: "p", Sources: []string{"s"}, HealthProfile: "h"}}, Policies: []config.Policy{{Name: "r"}}, Listeners: []config.Listener{{Name: "l", Type: "http", Listen: addr, Pool: "p", Policy: "r", AllowedSources: []string{"127.0.0.0/8"}}}}
+	rt, err := StartPortableRuntime(context.Background(), cfg, PortableOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("initial survey did not start")
+	}
+	refresh := make(chan error, 1)
+	go func() { refresh <- rt.RefreshSources(context.Background()) }()
+	done := make(chan struct{})
+	go func() { _ = rt.Close(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("close blocked during initial survey")
+	}
+	select {
+	case err := <-refresh:
+		if err == nil {
+			t.Fatal("refresh succeeded during close")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("refresh did not stop")
+	}
+}

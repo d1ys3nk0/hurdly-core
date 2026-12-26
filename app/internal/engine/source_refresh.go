@@ -135,14 +135,22 @@ func (r *PortableRuntime) RefreshSources(ctx context.Context) error {
 		oldCancel()
 	}
 	for _, p := range prepared {
+		p.recoveryDone = make(chan struct{})
 		r.recoveries.Add(1)
-		go func(p *runtimePool) { defer r.recoveries.Done(); runPoolRecovery(generationCtx, p, r.recoveryInterval) }(p)
+		go func(p *runtimePool) {
+			defer r.recoveries.Done()
+			defer close(p.recoveryDone)
+			runPoolRecovery(generationCtx, p, r.recoveryInterval)
+		}(p)
 	}
 	if oldGeneration != nil {
 		r.retirements.Add(1)
 		go func() {
 			defer r.retirements.Done()
 			for _, p := range oldPools {
+				if p.recoveryDone != nil {
+					<-p.recoveryDone
+				}
 				p.pool.CloseUDP()
 			}
 			deadline, cancel := context.WithTimeout(r.runtimeCtx, r.drainTimeout)
