@@ -19,6 +19,8 @@ import (
 	"github.com/d1ys3nk0/hurdly/app/internal/source"
 )
 
+const maxStateBytes = 16 << 20
+
 var errState = errors.New("source state unavailable")
 
 type record struct {
@@ -65,8 +67,8 @@ func Open(path string, inputs []source.Input, opts source.Options) (*Manager, er
 	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
 		return nil, errState
 	}
-	data, err := io.ReadAll(io.LimitReader(f, 16<<20))
-	if err != nil {
+	data, err := io.ReadAll(io.LimitReader(f, maxStateBytes+1))
+	if err != nil || len(data) > maxStateBytes {
 		return nil, errState
 	}
 	var r record
@@ -107,7 +109,7 @@ func (m *Manager) Refresh(ctx context.Context) error {
 		return errState
 	}
 	data, err := json.Marshal(record{Version: 1, Identity: m.identity, Candidates: nodes})
-	if err != nil {
+	if err != nil || len(data) > maxStateBytes {
 		return errState
 	}
 	dir := filepath.Dir(m.path)

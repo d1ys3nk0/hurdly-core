@@ -3,10 +3,12 @@ package sourcestate
 import (
 	"context"
 	"crypto/x509"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -127,25 +129,71 @@ func TestConcurrentRefreshAndCancellation(t *testing.T) {
 
 func TestTimedRefresh(t *testing.T) {
 	dir := t.TempDir()
-	if err := os.Chmod(dir, 0700); err != nil {
+	os.Chmod(dir, 0700)
+	var body atomic.Value
+	body.Store("socks://first.invalid:1080")
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(body.Load().(string))) }))
+	defer server.Close()
+	roots := x509.NewCertPool()
+	roots.AddCert(server.Certificate())
+	m, err := Open(filepath.Join(dir, "cache"), []source.Input{{Name: "one", URL: server.URL}}, source.Options{Roots: roots})
+	if err != nil {
 		t.Fatal(err)
 	}
-	m, _ := Open(filepath.Join(dir, "cache"), []source.Input{{Name: "one", Data: []byte("socks://first.invalid:1080")}}, source.Options{})
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- m.Run(ctx, time.Millisecond) }()
-	deadline := time.After(time.Second)
-	for len(m.Snapshot()) == 0 {
-		select {
-		case <-deadline:
-			cancel()
-			t.Fatal("scheduled refresh did not run")
-		default:
+	go func() { done <- m.Run(ctx, 10*time.Millisecond) }()
+	defer func() { cancel(); <-done }()
+	wait := func(pred func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for !pred() {
+			if time.Now().After(deadline) {
+				t.Fatal("scheduled refresh did not publish")
+			}
 			time.Sleep(time.Millisecond)
 		}
 	}
-	cancel()
-	<-done
+	wait(func() bool { return len(m.Snapshot()) == 1 })
+	initial := m.Snapshot()[0].ID
+	body.Store("socks://second.invalid:1080")
+	wait(func() bool { s := m.Snapshot(); return len(s) == 1 && s[0].ID != initial })
+}
+
+func TestOversizedRefreshRetainsRestorableSnapshot(t *testing.T) {
+	dir := t.TempDir()
+	os.Chmod(dir, 0700)
+	var body atomic.Value
+	body.Store("socks://first.invalid:1080")
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(body.Load().(string))) }))
+	defer server.Close()
+	roots := x509.NewCertPool()
+	roots.AddCert(server.Certificate())
+	opts := source.Options{Roots: roots}
+	inputs := make([]source.Input, 128)
+	for i := range inputs {
+		inputs[i] = source.Input{Name: fmt.Sprintf("source-%d", i), URL: server.URL}
+	}
+	path := filepath.Join(dir, "cache")
+	m, err := Open(path, inputs, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	id := m.Snapshot()[0].ID
+	body.Store("socks://second.invalid:1080#" + strings.Repeat("a", 140000))
+	if m.Refresh(context.Background()) == nil {
+		t.Fatal("oversized state accepted")
+	}
+	if m.Snapshot()[0].ID != id {
+		t.Fatal("memory changed")
+	}
+	restored, err := Open(path, inputs, opts)
+	if err != nil || len(restored.Snapshot()) != 1 || restored.Snapshot()[0].ID != id {
+		t.Fatal("prior snapshot not restorable")
+	}
 }
 
 func TestInterruptedTemporaryWriteIsIgnored(t *testing.T) {
