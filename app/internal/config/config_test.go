@@ -133,8 +133,14 @@ func TestPoolStrategy(t *testing.T) {
 	if err := os.WriteFile(path, []byte(base), 0600); err != nil {
 		t.Fatal(err)
 	}
-	c, err := config.Load(path)
-	if err != nil || c.Pools[0].Strategy != "round-robin" {
-		t.Fatalf("strategy: %v", err)
+	for _, strategy := range []string{"round-robin", "least-connections", "weighted"} {
+		data := strings.Replace(base, "round-robin", strategy, 1)
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		c, err := config.Load(path)
+		if err != nil || c.Pools[0].Strategy != strategy {
+			t.Fatalf("strategy %s: %v", strategy, err)
+		}
 	}
 }

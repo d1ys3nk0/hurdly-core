@@ -259,7 +259,7 @@ func (c *Config) validate() error {
 			seen[s] = true
 		}
 		switch p.Strategy {
-		case "", "failover", "fastest", "round-robin", "manual":
+		case "", "failover", "fastest", "round-robin", "manual", "least-connections", "weighted":
 		default:
 			return fmt.Errorf("pools[%d]: invalid strategy", i)
 		}

@@ -73,16 +73,24 @@ func (d *portableDispatcher) NewConnection(ctx context.Context, conn net.Conn, m
 			_ = N.CloseOnHandshakeFailure(conn, close, errors.New("route unavailable"))
 			return
 		}
-		candidate, err := selector.Select()
+		candidate, release, err := selector.Acquire()
 		if err != nil {
 			_ = N.CloseOnHandshakeFailure(conn, close, errors.New("route unavailable"))
 			return
 		}
+		stop := context.AfterFunc(ctx, func() { _ = conn.Close(); release() })
+		onClose := func(err error) {
+			stop()
+			release()
+			if close != nil {
+				close(err)
+			}
+		}
 		err = candidate.WithOutbound(func(target adapter.Outbound) {
-			d.connections.NewConnection(ctx, target, conn, m, close)
+			d.connections.NewConnection(ctx, target, conn, m, onClose)
 		})
 		if err != nil {
-			_ = N.CloseOnHandshakeFailure(conn, close, errors.New("route unavailable"))
+			_ = N.CloseOnHandshakeFailure(conn, onClose, errors.New("route unavailable"))
 		} else if d.onSelected != nil {
 			d.onSelected(decision, candidate.ID())
 		}
