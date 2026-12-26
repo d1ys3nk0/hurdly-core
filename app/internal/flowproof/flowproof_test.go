@@ -1,0 +1,187 @@
+// Package flowproof exercises a candidate sing-box per-flow integration seam.
+package flowproof
+
+import (
+	"bufio"
+	"context"
+	"encoding/base64"
+	"fmt"
+	"net"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	box "github.com/sagernet/sing-box"
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/adapter/outbound"
+	"github.com/sagernet/sing-box/include"
+	"github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing/common/json"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/service"
+)
+
+type event struct {
+	metadata adapter.InboundContext
+	exit     string
+	closed   bool
+	err      error
+}
+type dispatcher struct {
+	outbound.Adapter
+	out         adapter.OutboundManager
+	connections adapter.ConnectionManager
+	events      chan event
+}
+
+func (d *dispatcher) DialContext(context.Context, string, M.Socksaddr) (net.Conn, error) {
+	return nil, fmt.Errorf("unexpected dial")
+}
+func (d *dispatcher) ListenPacket(context.Context, M.Socksaddr) (net.PacketConn, error) {
+	return nil, fmt.Errorf("unexpected packet")
+}
+func (d *dispatcher) NewConnection(ctx context.Context, conn net.Conn, m adapter.InboundContext, close N.CloseHandlerFunc) {
+	exit := "exit-a"
+	if m.User == "bob" {
+		exit = "exit-b"
+	}
+	d.events <- event{metadata: m, exit: exit}
+	target, ok := d.out.Outbound(exit)
+	if !ok {
+		panic("missing fixture exit")
+	}
+	d.connections.NewConnection(ctx, target, conn, m, func(err error) {
+		d.events <- event{metadata: m, exit: exit, closed: true, err: err}
+		if close != nil {
+			close(err)
+		}
+	})
+}
+
+func upstream(t *testing.T, label string) string {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect {
+			http.Error(w, "CONNECT required", 405)
+			return
+		}
+		c, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		fmt.Fprint(c, "HTTP/1.1 200 Connection Established\r\n\r\n")
+		scanner := bufio.NewScanner(c)
+		for scanner.Scan() {
+			fmt.Fprintf(c, "%s:%s\n", label, scanner.Text())
+		}
+	})}
+	go srv.Serve(l)
+	t.Cleanup(func() { srv.Close(); l.Close() })
+	return l.Addr().String()
+}
+func port(t *testing.T) int {
+	t.Helper()
+	l, e := net.Listen("tcp", "127.0.0.1:0")
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer l.Close()
+	return l.Addr().(*net.TCPAddr).Port
+}
+func proxyConn(t *testing.T, addr, user string) net.Conn {
+	t.Helper()
+	c, e := net.DialTimeout("tcp", addr, 3*time.Second)
+	if e != nil {
+		t.Fatal(e)
+	}
+	c.SetDeadline(time.Now().Add(10 * time.Second))
+	fmt.Fprintf(c, "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\nProxy-Authorization: Basic %s\r\n\r\n", base64.StdEncoding.EncodeToString([]byte(user+":pw")))
+	resp, e := http.ReadResponse(bufio.NewReader(c), &http.Request{Method: http.MethodConnect})
+	if e != nil {
+		t.Fatal(e)
+	}
+	if resp.StatusCode != 200 {
+		t.Fatalf("CONNECT: %s", resp.Status)
+	}
+	return c
+}
+func exchange(t *testing.T, c net.Conn, want string) {
+	t.Helper()
+	fmt.Fprint(c, "hello\n")
+	line, e := bufio.NewReader(c).ReadString('\n')
+	if e != nil {
+		t.Fatal(e)
+	}
+	if line != want+":hello\n" {
+		t.Fatalf("got %q", line)
+	}
+}
+func next(t *testing.T, ch <-chan event) event {
+	t.Helper()
+	select {
+	case e := <-ch:
+		return e
+	case <-time.After(5 * time.Second):
+		t.Fatal("event timeout")
+		return event{}
+	}
+}
+
+func TestConcurrentHTTPFlows(t *testing.T) {
+	a, b := upstream(t, "a"), upstream(t, "b")
+	ah, ap, _ := net.SplitHostPort(a)
+	bh, bp, _ := net.SplitHostPort(b)
+	listen := port(t)
+	cfg := fmt.Sprintf(`{"log":{"disabled":true},"inbounds":[{"type":"http","tag":"http-in","listen":"127.0.0.1","listen_port":%d,"users":[{"username":"alice","password":"pw"},{"username":"bob","password":"pw"}]}],"outbounds":[{"type":"proof","tag":"dispatch"},{"type":"http","tag":"exit-a","server":%q,"server_port":%s},{"type":"http","tag":"exit-b","server":%q,"server_port":%s}]}`, listen, ah, ap, bh, bp)
+	events := make(chan event, 16)
+	registry := include.OutboundRegistry()
+	outbound.Register[struct{}](registry, "proof", func(ctx context.Context, _ adapter.Router, _ log.ContextLogger, tag string, _ struct{}) (adapter.Outbound, error) {
+		return &dispatcher{Adapter: outbound.NewAdapter("proof", tag, []string{N.NetworkTCP}, nil), out: service.FromContext[adapter.OutboundManager](ctx), connections: service.FromContext[adapter.ConnectionManager](ctx), events: events}, nil
+	})
+	ctx := box.Context(service.ExtendContext(context.Background()), include.InboundRegistry(), registry, include.EndpointRegistry(), include.DNSTransportRegistry(), include.ServiceRegistry(), include.CertificateProviderRegistry())
+	opts, e := json.UnmarshalExtendedContext[option.Options](ctx, []byte(cfg))
+	if e != nil {
+		t.Fatal(e)
+	}
+	instance, e := box.New(box.Options{Context: ctx, Options: opts})
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = instance.Start(); e != nil {
+		t.Fatal(e)
+	}
+	defer instance.Close()
+	addr := fmt.Sprintf("127.0.0.1:%d", listen)
+	c1 := proxyConn(t, addr, "alice")
+	defer c1.Close()
+	e1 := next(t, events)
+	exchange(t, c1, "a")
+	c2 := proxyConn(t, addr, "bob")
+	defer c2.Close()
+	e2 := next(t, events)
+	exchange(t, c2, "b")
+	exchange(t, c1, "a")
+	for _, x := range []event{e1, e2} {
+		if x.metadata.Inbound != "http-in" || x.metadata.Source.Addr.String() != "127.0.0.1" || x.metadata.Destination.String() != "example.test:443" || !strings.HasPrefix(x.exit, "exit-") {
+			t.Fatalf("unexpected metadata: %+v", x)
+		}
+	}
+	if e1.metadata.User != "alice" || e2.metadata.User != "bob" || e1.exit != "exit-a" || e2.exit != "exit-b" {
+		t.Fatalf("wrong assignments: %+v %+v", e1, e2)
+	}
+	c1.Close()
+	c2.Close()
+	for range 2 {
+		if x := next(t, events); !x.closed {
+			t.Fatalf("expected close: %+v", x)
+		}
+	}
+}
