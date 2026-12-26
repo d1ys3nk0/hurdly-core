@@ -33,6 +33,8 @@ type record struct {
 // are never evidence of health or permission to serve traffic.
 type Manager struct {
 	mu             sync.Mutex
+	lock           *os.File
+	closed         bool
 	path, identity string
 	inputs         []source.Input
 	opts           source.Options
@@ -44,6 +46,36 @@ func Open(path string, inputs []source.Input, opts source.Options) (*Manager, er
 	if path == "" || len(inputs) == 0 {
 		return nil, errState
 	}
+	dir, err := filepath.Abs(filepath.Dir(path))
+	if err != nil {
+		return nil, errState
+	}
+	dir, err = filepath.EvalSymlinks(dir)
+	if err != nil {
+		return nil, errState
+	}
+	info, err := os.Stat(dir)
+	if err != nil || !info.IsDir() || info.Mode().Perm()&0077 != 0 {
+		return nil, errState
+	}
+	path = filepath.Join(dir, filepath.Base(path))
+	if info, e := os.Lstat(path); e == nil && info.Mode()&os.ModeSymlink != 0 {
+		return nil, errState
+	}
+	lock, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, errState
+	}
+	if lockFile(lock) != nil {
+		lock.Close()
+		return nil, errState
+	}
+	success := false
+	defer func() {
+		if !success {
+			lock.Close()
+		}
+	}()
 	copied := make([]source.Input, len(inputs))
 	for i, v := range inputs {
 		copied[i] = v
@@ -54,16 +86,17 @@ func Open(path string, inputs []source.Input, opts source.Options) (*Manager, er
 		return nil, errState
 	}
 	h := sha256.Sum256(b)
-	m := &Manager{path: path, identity: hex.EncodeToString(h[:]), inputs: copied, opts: opts}
+	m := &Manager{path: path, identity: hex.EncodeToString(h[:]), inputs: copied, opts: opts, lock: lock}
 	f, err := os.Open(path)
 	if os.IsNotExist(err) {
+		success = true
 		return m, nil
 	}
 	if err != nil {
 		return nil, errState
 	}
 	defer f.Close()
-	info, err := f.Stat()
+	info, err = f.Stat()
 	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
 		return nil, errState
 	}
@@ -81,6 +114,7 @@ func Open(path string, inputs []source.Input, opts source.Options) (*Manager, er
 		}
 		m.candidates = clone(r.Candidates)
 	}
+	success = true
 	return m, nil
 }
 
@@ -104,6 +138,9 @@ func clone(c []source.Candidate) []source.Candidate {
 func (m *Manager) Refresh(ctx context.Context) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.closed {
+		return errState
+	}
 	nodes, err := source.Import(ctx, m.inputs, m.opts)
 	if err != nil || len(nodes) == 0 {
 		return errState
@@ -233,4 +270,19 @@ func validCache(nodes []source.Candidate, inputs []source.Input) bool {
 		}
 	}
 	return true
+}
+
+// Close releases ownership of the state path. It must be called after stopping Run.
+func (m *Manager) Close() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return nil
+	}
+	m.closed = true
+	m.candidates = nil
+	if m.lock.Close() != nil {
+		return errState
+	}
+	return nil
 }

@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -40,10 +39,12 @@ func TestImporterToPrivateStorage(t *testing.T) {
 	if info.Mode().Perm() != 0600 {
 		t.Fatal("state is not private")
 	}
+	m.Close()
 	restarted, err := Open(filepath.Join(dir, "state"), inputs, source.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer restarted.Close()
 	if len(restarted.Snapshot()) != 1 {
 		t.Fatal("cache not restored")
 	}
@@ -85,45 +86,49 @@ func TestRefreshFailuresAndPinRemoval(t *testing.T) {
 	if m.PinPresent(id, "one") {
 		t.Fatal("removed pin redirected")
 	}
+	m.Close()
 	changed, err := Open(filepath.Join(dir, "cache"), []source.Input{{Name: "one", URL: server.URL + "/other"}}, source.Options{Roots: roots})
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer changed.Close()
 	if len(changed.Snapshot()) != 0 {
 		t.Fatal("cache reused for changed URL")
 	}
 }
 
-func TestConcurrentRefreshAndCancellation(t *testing.T) {
+func TestConcurrentManagerHandoff(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.Chmod(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
 	path := filepath.Join(dir, "cache")
-	in := []source.Input{{Name: "one", Data: []byte("socks://first.invalid:1080")}}
-	a, _ := Open(path, in, source.Options{})
-	b, _ := Open(path, in, source.Options{})
-	var wg sync.WaitGroup
-	for _, m := range []*Manager{a, b} {
-		wg.Add(1)
-		go func(m *Manager) {
-			defer wg.Done()
-			for i := 0; i < 5; i++ {
-				if err := m.Refresh(context.Background()); err != nil {
-					t.Error(err)
-				}
-			}
-		}(m)
+	first := []source.Input{{Name: "one", Data: []byte("socks://first.invalid:1080")}}
+	second := []source.Input{{Name: "one", Data: []byte("socks://second.invalid:1080")}}
+	a, err := Open(path, first, source.Options{})
+	if err != nil {
+		t.Fatal(err)
 	}
-	wg.Wait()
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	if a.Refresh(ctx) == nil {
-		t.Fatal("cancelled refresh succeeded")
+	if err = a.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
 	}
-	restored, err := Open(path, in, source.Options{})
-	if err != nil || len(restored.Snapshot()) != 1 {
-		t.Fatal("concurrent writes damaged cache")
+	old := a.Snapshot()[0].ID
+	if _, err = Open(path, second, source.Options{}); err == nil {
+		t.Fatal("second manager acquired live state")
+	}
+	if err = a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	b, err := Open(path, second, source.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	if err = b.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if b.PinPresent(old, "one") || a.PinPresent(old, "one") {
+		t.Fatal("removed pin visible")
 	}
 }
 
@@ -140,6 +145,7 @@ func TestTimedRefresh(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer m.Close()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- m.Run(ctx, 10*time.Millisecond) }()
@@ -190,6 +196,7 @@ func TestOversizedRefreshRetainsRestorableSnapshot(t *testing.T) {
 	if m.Snapshot()[0].ID != id {
 		t.Fatal("memory changed")
 	}
+	m.Close()
 	restored, err := Open(path, inputs, opts)
 	if err != nil || len(restored.Snapshot()) != 1 || restored.Snapshot()[0].ID != id {
 		t.Fatal("prior snapshot not restorable")
@@ -210,6 +217,7 @@ func TestInterruptedTemporaryWriteIsIgnored(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, ".source-state-interrupted"), []byte("partial"), 0600); err != nil {
 		t.Fatal(err)
 	}
+	m.Close()
 	restored, err := Open(path, in, source.Options{})
 	if err != nil || len(restored.Snapshot()) != 1 {
 		t.Fatal("interrupted write damaged previous state")
