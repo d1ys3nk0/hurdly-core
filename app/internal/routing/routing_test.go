@@ -13,7 +13,7 @@ func TestInboundPolicyAndPool(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct{ in, host, action, pool string }{
-		{"a", "EXAMPLE.TEST", "direct", ""}, {"a", "192.0.2.5", "block", ""}, {"a", "else.test", "proxy", "pool-a"}, {"b", "else.test", "proxy", "pool-b"}, {"unknown", "else.test", "block", ""},
+		{"a", "EXAMPLE.TEST", "direct", ""}, {"a", "example.test:443", "direct", ""}, {"a", "192.0.2.5", "block", ""}, {"a", "else.test", "proxy", "pool-a"}, {"b", "else.test", "proxy", "pool-b"}, {"unknown", "else.test", "block", ""},
 	} {
 		got := r.Decide(tc.in, tc.host)
 		if got.Action != tc.action || got.Pool != tc.pool {

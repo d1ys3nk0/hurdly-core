@@ -3,6 +3,7 @@ package routing
 
 import (
 	"fmt"
+	"net"
 	"net/netip"
 	"strings"
 
@@ -119,7 +120,11 @@ func (r *Router) Decide(name, destination string) Decision {
 	if !ok {
 		return Decision{Action: "block", Destination: strings.ToLower(strings.TrimSuffix(destination, ".")), Generation: r.generation}
 	}
-	host := strings.ToLower(strings.TrimSuffix(destination, "."))
+	key := strings.ToLower(strings.TrimSuffix(destination, "."))
+	host := key
+	if h, _, err := net.SplitHostPort(destination); err == nil {
+		host = strings.ToLower(strings.TrimSuffix(h, "."))
+	}
 	ip, err := netip.ParseAddr(host)
 	action := in.policy.fallback
 	matched := ""
@@ -131,8 +136,8 @@ func (r *Router) Decide(name, destination string) Decision {
 		}
 	}
 	if action == "proxy" {
-		return Decision{Action: action, Pool: in.pool, Inbound: name, Rule: matched, Destination: host, Generation: r.generation}
+		return Decision{Action: action, Pool: in.pool, Inbound: name, Rule: matched, Destination: key, Generation: r.generation}
 	}
-	return Decision{Action: action, Inbound: name, Rule: matched, Destination: host, Generation: r.generation}
+	return Decision{Action: action, Inbound: name, Rule: matched, Destination: key, Generation: r.generation}
 }
 func valid(action string) bool { return action == "direct" || action == "block" || action == "proxy" }

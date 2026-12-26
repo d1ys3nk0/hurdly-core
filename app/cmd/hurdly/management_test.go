@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/d1ys3nk0/hurdly/app/internal/config"
 	"github.com/d1ys3nk0/hurdly/app/internal/management"
+	"github.com/d1ys3nk0/hurdly/app/internal/routing"
 )
 
 func TestManagedRuntimeReloadAndControls(t *testing.T) {
@@ -207,6 +209,7 @@ func TestCLISelectAndResurvey(t *testing.T) {
 	}
 	t.Setenv("HURDLY_CONTROL_TOKEN_FILE", token)
 	t.Setenv("HURDLY_CONTROL_ADDRESS", address)
+	t.Setenv("HURDLY_OVERRIDES_FILE", filepath.Join(dir, "overrides.json"))
 	cfg := &config.Config{Sources: []config.Source{{Name: "s", Path: nodes}}, HealthProfiles: []config.HealthProfile{{Name: "h", Rounds: 1, Successes: 1, Targets: []config.HealthTarget{{URL: "http://example.test/", Bytes: 1}}}}, Pools: []config.Pool{{Name: "p", Sources: []string{"s"}, HealthProfile: "h", Strategy: "manual"}}, Policies: []config.Policy{{Name: "r"}}, Listeners: []config.Listener{{Name: "l", Type: "http", Listen: proxy, Pool: "p", Policy: "r", AllowedSources: []string{"127.0.0.0/8"}}}}
 	runtime, stop, e := startManaged(context.Background(), "", cfg)
 	if e != nil {
@@ -315,5 +318,18 @@ func TestEventTokenFileMustDiffer(t *testing.T) {
 	t.Setenv("HURDLY_EVENTS_TOKEN_FILE", path)
 	if _, _, err := startManaged(context.Background(), "", nil); err == nil {
 		t.Fatal("same token accepted")
+	}
+}
+
+func TestOverrideUnavailableWithoutStatePath(t *testing.T) {
+	c := &config.Config{Policies: []config.Policy{{Name: "p"}}, Listeners: []config.Listener{{Name: "i", Policy: "p", Pool: "pool"}}}
+	d, err := routing.NewDispatcher(c, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := &managedRuntime{router: d}
+	err = m.UpdateOverrides(context.Background(), management.OverrideUpdate{Policy: "p", Rules: []config.Rule{{Domain: "example.test", Action: "block"}}})
+	if !errors.Is(err, management.ErrUnavailable) || d.Decide("i", "example.test").Action != "proxy" {
+		t.Fatalf("update %v", err)
 	}
 }

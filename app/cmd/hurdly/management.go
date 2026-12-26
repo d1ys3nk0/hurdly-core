@@ -25,14 +25,15 @@ import (
 const defaultControlAddress = "127.0.0.1:8765"
 
 type managedRuntime struct {
-	runtime    *engine.PortableRuntime
-	path       string
-	mu         sync.Mutex
-	cfg        *config.Config
-	router     *routing.Dispatcher
-	hub        *management.Hub
-	observed   map[routing.Decision]string
-	observedMu sync.Mutex
+	runtime      *engine.PortableRuntime
+	path         string
+	mu           sync.Mutex
+	cfg          *config.Config
+	router       *routing.Dispatcher
+	hub          *management.Hub
+	observed     map[routing.Decision]string
+	observedMu   sync.Mutex
+	overridePath string
 }
 
 func (m *managedRuntime) Decide(inbound, destination string) routing.Decision {
@@ -95,6 +96,9 @@ func (m *managedRuntime) Diagnose(_ context.Context, r management.DiagnosticRequ
 	return management.Diagnostic{Inbound: d.Inbound, Route: d.Action, Reason: d.Rule, ObservedExit: id, Reachability: "unknown"}, nil
 }
 func (m *managedRuntime) UpdateOverrides(_ context.Context, update management.OverrideUpdate) error {
+	if m.overridePath == "" {
+		return management.ErrUnavailable
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := m.router.Update(update.Policy, update.Rules); err != nil {
@@ -192,7 +196,7 @@ func startManaged(ctx context.Context, path string, c *config.Config) (*engine.P
 		return nil, nil, err
 	}
 	hub, _ := management.NewHub(16, 16)
-	m := &managedRuntime{cfg: c, path: path, hub: hub, router: router, observed: make(map[routing.Decision]string)}
+	m := &managedRuntime{cfg: c, path: path, hub: hub, router: router, overridePath: os.Getenv("HURDLY_OVERRIDES_FILE"), observed: make(map[routing.Decision]string)}
 	runtime, err := engine.StartPortableRuntime(ctx, c, engine.PortableOptions{Decider: m, OnSelected: func(d routing.Decision, id string) {
 		m.observedMu.Lock()
 		if len(m.observed) >= 256 {
