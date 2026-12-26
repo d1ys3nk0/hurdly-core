@@ -84,6 +84,8 @@ func (m *managedRuntime) Resurvey(ctx context.Context, p string) error {
 }
 func (m *managedRuntime) Diagnose(_ context.Context, r management.DiagnosticRequest) (management.Diagnostic, error) {
 	d := m.Decide(r.Inbound, r.Destination)
+	// Engine observations identify a host or IP across ports, not a particular port.
+	// A port-qualified query has a different key and therefore remains unknown.
 	m.observedMu.Lock()
 	id := m.observed[d]
 	m.observedMu.Unlock()

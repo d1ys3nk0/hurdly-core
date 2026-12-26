@@ -285,6 +285,9 @@ func TestCLISelectAndResurvey(t *testing.T) {
 	if got.ObservedExit != snapshot.Servers[0].Name || got.Inbound != "l" || got.Reachability != "unknown" {
 		t.Fatalf("observation %+v", got)
 	}
+	if got = diagnose("example.test:80"); got.ObservedExit != "unknown" {
+		t.Fatalf("port-qualified observation %+v", got)
+	}
 	if got = diagnose("other.test"); got.ObservedExit != "unknown" {
 		t.Fatalf("wrong destination %+v", got)
 	}
