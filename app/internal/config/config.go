@@ -202,7 +202,7 @@ func (c *Config) validate() error {
 		sources[s.Name] = true
 	}
 	for i, h := range c.HealthProfiles {
-		if h.Name == "" || profiles[h.Name] || h.Rounds < 1 || h.Successes < 1 || h.Successes > h.Rounds {
+		if h.Name == "" || profiles[h.Name] || h.Rounds < 1 || h.Rounds > 100 || len(h.Targets) > 100 || h.Successes < 1 || h.Successes > h.Rounds {
 			return fmt.Errorf("health_profiles[%d]: invalid name or success threshold", i)
 		}
 		for _, target := range h.Targets {

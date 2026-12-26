@@ -115,12 +115,22 @@ func (m *Monitor) Evaluate(ctx context.Context, route *Route, p Profile, freshne
 				if ctx.Err() != nil {
 					return Decision{}, ctx.Err()
 				}
-				m.mu.Lock()
-				if m.cache == nil {
-					m.cache = make(map[cacheKey]Measurement)
+				if freshness > 0 {
+					m.mu.Lock()
+					if m.cache == nil {
+						m.cache = make(map[cacheKey]Measurement)
+					}
+					if prior, exists := m.cache[key]; !exists || prior.At.Before(v.At) {
+						if len(m.cache) >= 1024 && !exists {
+							for k := range m.cache {
+								delete(m.cache, k)
+								break
+							}
+						}
+						m.cache[key] = v
+					}
+					m.mu.Unlock()
 				}
-				m.cache[key] = v
-				m.mu.Unlock()
 			}
 			d.Results[i] = append(d.Results[i], v)
 			if v.OK {
@@ -136,7 +146,7 @@ func (m *Monitor) Evaluate(ctx context.Context, route *Route, p Profile, freshne
 
 // ValidateProfile checks a complete executable profile without probing.
 func ValidateProfile(p Profile) error {
-	if p.Name == "" || p.Rounds < 1 || p.Successes < 1 || p.Successes > p.Rounds || len(p.Targets) == 0 {
+	if p.Name == "" || p.Rounds < 1 || p.Rounds > 100 || len(p.Targets) > 100 || p.Successes < 1 || p.Successes > p.Rounds || len(p.Targets) == 0 {
 		return errors.New("invalid profile")
 	}
 	for _, t := range p.Targets {
@@ -152,6 +162,14 @@ func validate(p Probe) error {
 		return errors.New("invalid probe")
 	}
 	return nil
+}
+func identityEncoding(values []string) bool {
+	for _, value := range values {
+		if !strings.EqualFold(strings.TrimSpace(value), "identity") {
+			return false
+		}
+	}
+	return true
 }
 func measure(ctx context.Context, r *Route, p Probe) Measurement {
 	start := time.Now()
@@ -172,7 +190,7 @@ func measure(ctx context.Context, r *Route, p Probe) Measurement {
 		resp, err = client.Do(req)
 		if err == nil {
 			defer resp.Body.Close()
-			if resp.StatusCode != p.Status || (resp.Header.Get("Content-Encoding") != "" && !strings.EqualFold(resp.Header.Get("Content-Encoding"), "identity")) || (p.Range != "" && resp.Header.Get("Content-Range") != p.ContentRange) {
+			if resp.StatusCode != p.Status || !identityEncoding(resp.Header.Values("Content-Encoding")) || (p.Range != "" && resp.Header.Get("Content-Range") != p.ContentRange) {
 				err = errors.New("unexpected response")
 			} else {
 				var n int64
@@ -183,7 +201,7 @@ func measure(ctx context.Context, r *Route, p Probe) Measurement {
 			}
 		}
 	}
-	return Measurement{OK: err == nil, Duration: time.Since(start), At: time.Now(), Err: err}
+	return Measurement{OK: err == nil, Duration: time.Since(start), At: start, Err: err}
 }
 
 // UDP performs an independent request/reply through the same candidate.

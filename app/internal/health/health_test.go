@@ -127,6 +127,10 @@ func TestResponseValidationAndCancellation(t *testing.T) {
 			w.Header().Set("Content-Range", "bytes 0-3/8")
 			w.WriteHeader(206)
 			_, _ = w.Write([]byte("test"))
+		case "/duplicate":
+			w.Header().Add("Content-Encoding", "identity")
+			w.Header().Add("Content-Encoding", "gzip")
+			_, _ = w.Write([]byte("test"))
 		case "/encoded":
 			w.Header().Set("Content-Encoding", "gzip")
 			_, _ = w.Write([]byte("test"))
@@ -153,6 +157,7 @@ func TestResponseValidationAndCancellation(t *testing.T) {
 	}{
 		{"range", Probe{URL: server.URL + "/range", Status: 206, Bytes: 4, Range: "bytes=0-3", ContentRange: "bytes 0-3/8", Timeout: time.Second}, true},
 		{"wrong range", Probe{URL: server.URL + "/range", Status: 206, Bytes: 4, Range: "bytes=0-3", ContentRange: "bytes 1-4/8", Timeout: time.Second}, false},
+		{"duplicate encoding", Probe{URL: server.URL + "/duplicate", Status: 200, Bytes: 4, Timeout: time.Second}, false},
 		{"encoded", Probe{URL: server.URL + "/encoded", Status: 200, Bytes: 4, Timeout: time.Second}, false},
 		{"redirect", Probe{URL: server.URL + "/redirect", Status: 206, Bytes: 4, Timeout: time.Second}, false},
 		{"size", Probe{URL: server.URL, Status: 200, Bytes: 4, Timeout: time.Second}, false},
