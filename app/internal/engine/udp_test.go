@@ -981,3 +981,104 @@ func (a *heldUDPAssociation) exchange(target string) error {
 	}
 	return nil
 }
+
+func TestUDPFailedHandoffReleasesLoadAndRecoveryUsesHealthyExit(t *testing.T) {
+	a := startUDPProxyFixture(t)
+	b := startAdditionalUDPProxy(t, a.EchoAddress)
+	inputs := []source.Input{{Name: "a", Data: []byte("socks://" + a.SOCKSAddress)}, {Name: "b", Data: []byte("socks://" + b.SOCKSAddress)}}
+	nodes, err := source.Import(context.Background(), inputs, source.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "nodes")
+	if err = os.WriteFile(path, []byte("socks://"+a.SOCKSAddress+"\nsocks://"+b.SOCKSAddress), 0600); err != nil {
+		t.Fatal(err)
+	}
+	l, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := l.Addr().String()
+	l.Close()
+	cfg := &config.Config{Sources: []config.Source{{Name: "s", Path: path}}, HealthProfiles: []config.HealthProfile{{Name: "h", Rounds: 1, Successes: 1, Targets: []config.HealthTarget{{URL: "http://" + a.EchoAddress, Bytes: 2}}, UDP: &config.HealthUDPProbe{Address: a.EchoAddress, Request: "probe", Expected: "probe", TimeoutMS: 250}}}, Pools: []config.Pool{{Name: "p", Sources: []string{"s"}, HealthProfile: "h", Strategy: "least-connections"}}, Policies: []config.Policy{{Name: "r"}}, Listeners: []config.Listener{{Name: "l", Type: "socks5", Listen: addr, Pool: "p", Policy: "r", UDP: true, UDPTimeoutSeconds: 1, AllowedSources: []string{"127.0.0.0/8"}}}}
+	events := make(chan string, 20)
+	rt, err := engine.StartPortableRuntime(context.Background(), cfg, engine.PortableOptions{OnSelected: func(_ routing.Decision, id string) { events <- id }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		snap, e := rt.Snapshot("p")
+		ready := 0
+		for _, m := range snap.Active {
+			if m.UDPAvailable {
+				ready++
+			}
+		}
+		if e == nil && ready == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("qualification %+v %v", snap, e)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	deadID, healthyID := nodes[0].ID, nodes[1].ID
+	if deadID < healthyID {
+		a.stop()
+	} else {
+		deadID, healthyID = healthyID, deadID
+		b.stop()
+	}
+	// The first stale selection fails; it must not be replayed on the other exit.
+	if err = exchangeUDPAssociation(addr, a.EchoAddress); err == nil {
+		t.Fatal("failed exit unexpectedly replied")
+	}
+	select {
+	case id := <-events:
+		if id != deadID {
+			t.Fatalf("first selected %s", id)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("missing failed selection")
+	}
+	// A second independent attempt chooses the same lowest-load dead exit, proving
+	// the failed handoff did not leave its load behind or replay to the healthy exit.
+	if err = exchangeUDPAssociation(addr, a.EchoAddress); err == nil {
+		t.Fatal("failed exit unexpectedly replied")
+	}
+	select {
+	case id := <-events:
+		if id != deadID {
+			t.Fatalf("failed handoff retained load: %s", id)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("missing second selection")
+	}
+	if err = rt.Resurvey(context.Background(), "p"); err != nil {
+		t.Fatal(err)
+	}
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		snap, e := rt.Snapshot("p")
+		if e == nil && len(snap.Active) == 1 && snap.Active[0].ID == healthyID && snap.Active[0].UDPAvailable {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("recovery %+v %v", snap, e)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err = exchangeUDPAssociation(addr, a.EchoAddress); err != nil {
+		t.Fatalf("healthy exit unavailable: %v", err)
+	}
+	select {
+	case id := <-events:
+		if id != healthyID {
+			t.Fatalf("recovery selected %s", id)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("missing recovered selection")
+	}
+}
