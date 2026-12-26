@@ -206,3 +206,9 @@ func TestIncompleteFullSurveyDoesNotAdmit(t *testing.T) {
 		t.Fatalf("incomplete: %+v", s)
 	}
 }
+
+func TestUnsurveyedPoolIsWaiting(t *testing.T) {
+	if s := new(Pool).Snapshot(); s.State != Waiting || s.Complete || len(s.Active) != 0 {
+		t.Fatalf("initial: %+v", s)
+	}
+}

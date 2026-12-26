@@ -59,6 +59,9 @@ func (p *Pool) Snapshot() Snapshot {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	s := p.snapshot
+	if s.State == "" {
+		s.State = Waiting
+	}
 	s.Active = append([]Member(nil), s.Active...)
 	s.Reserve = append([]Member(nil), s.Reserve...)
 	return s
