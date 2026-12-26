@@ -3,6 +3,7 @@ package engine_test
 import (
 	"bufio"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"golang.org/x/net/proxy"
@@ -11,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -209,5 +211,227 @@ func TestPortableRestrictionsRejectAccess(t *testing.T) {
 	resp.Body.Close()
 	if err != nil || string(body) != "reached" {
 		t.Fatalf("authorized: %q %v", body, err)
+	}
+}
+
+func TestPortableTUNPeer(t *testing.T) {
+	if os.Getenv("HURDLY_TUN_PEER") != "1" {
+		t.Skip("isolated peer only")
+	}
+	if _, err := os.Stat("/.dockerenv"); err != nil {
+		t.Fatal("container required")
+	}
+	var peerIP net.IP
+	interfaces, err := net.Interfaces()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, it := range interfaces {
+		if it.Name == "eth0" {
+			addrs, _ := it.Addrs()
+			for _, addr := range addrs {
+				ip, _, _ := net.ParseCIDR(addr.String())
+				if ip.To4() != nil {
+					peerIP = ip.To4()
+				}
+			}
+		}
+	}
+	if peerIP == nil {
+		t.Fatal("peer IPv4 missing")
+	}
+	dns, err := net.ListenPacket("udp", ":53")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dns.Close()
+	go func() {
+		buf := make([]byte, 512)
+		for {
+			n, addr, e := dns.ReadFrom(buf)
+			if e != nil {
+				return
+			}
+			if n < 17 {
+				continue
+			}
+			request := append([]byte(nil), buf[:n]...)
+			end := 12
+			for end < n && request[end] != 0 {
+				end += int(request[end]) + 1
+			}
+			if end+5 > n {
+				continue
+			}
+			end += 5
+			kind := binary.BigEndian.Uint16(request[end-4 : end-2])
+			response := append([]byte(nil), request[:end]...)
+			response[2] = 0x81
+			response[3] = 0x80
+			response[6] = 0
+			response[7] = 0
+			if kind == 1 {
+				response[7] = 1
+				response = append(response, 0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4)
+				response = append(response, peerIP...)
+			}
+			fmt.Println("controlled DNS query")
+			dns.WriteTo(response, addr)
+		}
+	}()
+	for i, label := range []string{"pool-a", "pool-b"} {
+		port := 8089 + i
+		label := label
+		go func() {
+			server := &http.Server{Addr: fmt.Sprintf(":%d", port), Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != "CONNECT" {
+					http.Error(w, "CONNECT required", 405)
+					return
+				}
+				c, b, e := w.(http.Hijacker).Hijack()
+				if e != nil {
+					return
+				}
+				defer c.Close()
+				fmt.Fprint(b, "HTTP/1.1 200 Connection Established\r\n\r\n")
+				b.Flush()
+				req, e := http.ReadRequest(b.Reader)
+				if e != nil {
+					return
+				}
+				req.Body.Close()
+				fmt.Fprintf(b, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(label), label)
+				b.Flush()
+			})}
+			_ = server.ListenAndServe()
+		}()
+	}
+	server := &http.Server{Addr: ":8088", Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, "direct-peer") })}
+	t.Fatal(server.ListenAndServe())
+}
+
+func TestPortableTUNBypass(t *testing.T) {
+	peer := os.Getenv("HURDLY_TUN_TARGET")
+	if peer == "" {
+		t.Skip("isolated gateway only")
+	}
+	if _, err := os.Stat("/.dockerenv"); err != nil {
+		t.Fatal("container required")
+	}
+	ip := net.ParseIP(peer)
+	if ip == nil || !ip.IsPrivate() {
+		t.Fatal("private peer required")
+	}
+	interfaces, err := net.Interfaces()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, it := range interfaces {
+		if it.Name != "lo" && it.Name != "eth0" {
+			t.Fatalf("unexpected interface %s", it.Name)
+		}
+	}
+	cfg := &config.Config{Policies: []config.Policy{{Name: "tun", DefaultAction: "block"}}, Listeners: []config.Listener{{Name: "tun", Type: "tun", Pool: "p", Policy: "tun", TUNAddress: []string{"172.30.0.1/30"}, TUNRoutes: []string{peer + "/32"}}}}
+	request := func() (string, error) {
+		client := http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{Proxy: nil}}
+		resp, err := client.Get("http://" + net.JoinHostPort(peer, "8088"))
+		if err != nil {
+			return "", err
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		return string(body), err
+	}
+	instance, err := engine.StartPortable(context.Background(), cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body, err := request(); err == nil {
+		instance.Close()
+		t.Fatalf("TUN block escaped: %q", body)
+	}
+	if err = instance.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Policies[0].DefaultAction = "direct"
+
+	next := func() string {
+		l, e := net.Listen("tcp", "127.0.0.1:0")
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer l.Close()
+		return l.Addr().String()
+	}
+	httpAddr, socksAddr := next(), next()
+	for httpAddr == socksAddr {
+		socksAddr = next()
+	}
+	cfg.Policies = append(cfg.Policies, config.Policy{Name: "proxy"})
+	directAddr := next()
+	for directAddr == httpAddr || directAddr == socksAddr {
+		directAddr = next()
+	}
+	cfg.Listeners = append(cfg.Listeners, config.Listener{Name: "resolve", Type: "http", Listen: directAddr, Pool: "p", Policy: "tun", AllowedSources: []string{"127.0.0.0/8"}})
+	cfg.Listeners = append(cfg.Listeners, config.Listener{Name: "http", Type: "http", Listen: httpAddr, Pool: "a", Policy: "proxy", AllowedSources: []string{"127.0.0.0/8"}}, config.Listener{Name: "socks", Type: "socks5", Listen: socksAddr, Pool: "b", Policy: "proxy", Authentication: true, Users: []config.User{{Username: "alice", Password: "pw"}}})
+	options := func(raw string) json.RawMessage {
+		u, _ := url.Parse(raw)
+		h, p, _ := net.SplitHostPort(u.Host)
+		return json.RawMessage(fmt.Sprintf(`{"type":"http","server":%q,"server_port":%s}`, h, p))
+	}
+	instance, err = engine.StartPortable(context.Background(), cfg, map[string]json.RawMessage{"a": options("http://" + net.JoinHostPort(peer, "8089")), "b": options("http://" + net.JoinHostPort(peer, "8090"))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer instance.Close()
+	body, err := request()
+	if err != nil || body != "direct-peer" {
+		t.Fatalf("TUN direct: %q %v", body, err)
+	}
+	client := http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(&url.URL{Scheme: "http", Host: httpAddr})}, Timeout: 3 * time.Second}
+	response, err := client.Get("http://" + net.JoinHostPort(peer, "8088"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(response.Body)
+	response.Body.Close()
+	if err != nil || string(got) != "pool-a" {
+		t.Fatalf("HTTP proxy: %q %v", got, err)
+	}
+	dialer, err := proxy.SOCKS5("tcp", socksAddr, &proxy.Auth{User: "alice", Password: "pw"}, &net.Dialer{Timeout: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := dialer.Dial("tcp", net.JoinHostPort(peer, "8088"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(3 * time.Second))
+	fmt.Fprintf(conn, "GET / HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", peer)
+	response, err = http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: "GET"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err = io.ReadAll(response.Body)
+	response.Body.Close()
+	if err != nil || string(got) != "pool-b" {
+		t.Fatalf("SOCKS proxy: %q %v", got, err)
+	}
+	body, err = request()
+	if err != nil || body != "direct-peer" {
+		t.Fatalf("TUN direct after proxies: %q %v", body, err)
+	}
+	// The local resolver is the peer and lies inside the captured TUN route.
+	// A direct decision for this proxy listener must resolve and dial outside TUN.
+	resolving := http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(&url.URL{Scheme: "http", Host: directAddr})}, Timeout: 3 * time.Second}
+	resolved, err := resolving.Get("http://destination.hurdly.test:8088/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolvedBody, err := io.ReadAll(resolved.Body)
+	resolved.Body.Close()
+	if err != nil || string(resolvedBody) != "direct-peer" {
+		t.Fatalf("resolver bypass: %q %v", resolvedBody, err)
 	}
 }

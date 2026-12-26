@@ -81,9 +81,23 @@ func StartPortable(ctx context.Context, c *config.Config, poolExits map[string]j
 	}
 	inbounds := make([]any, 0, len(c.Listeners))
 	sources := map[string][]netip.Prefix{}
+	hasTUN := false
 	for _, l := range c.Listeners {
-		if l.Type == "tun" || l.UDP {
-			return nil, errors.New("TUN and UDP are not supported by portable runtime yet")
+		if l.UDP {
+			return nil, errors.New("UDP is not supported by portable runtime yet")
+		}
+		if l.Type == "tun" {
+			if hasTUN || l.Authentication || len(l.Users) > 0 || len(l.AllowedSources) > 0 || len(l.TUNAddress) == 0 || len(l.TUNRoutes) == 0 {
+				return nil, errors.New("TUN requires one address and route configuration")
+			}
+			for _, prefix := range append(append([]string{}, l.TUNAddress...), l.TUNRoutes...) {
+				if _, err := netip.ParsePrefix(prefix); err != nil {
+					return nil, errors.New("invalid TUN prefix")
+				}
+			}
+			hasTUN = true
+			inbounds = append(inbounds, map[string]any{"type": "tun", "tag": l.Name, "address": l.TUNAddress, "auto_route": true, "route_address": l.TUNRoutes})
+			continue
 		}
 		if l.Type != "http" && l.Type != "socks5" {
 			return nil, errors.New("unsupported listener")
@@ -135,15 +149,17 @@ func StartPortable(ctx context.Context, c *config.Config, poolExits map[string]j
 		if kind != "http" && kind != "socks" {
 			return nil, errors.New("unsupported pool exit")
 		}
-		if _, ok := value["detour"]; ok {
-			return nil, errors.New("pool detour unsupported")
+		for _, key := range []string{"detour", "bind_interface", "routing_mark", "network_strategy", "network_type", "fallback_network_type"} {
+			if _, ok := value[key]; ok {
+				return nil, errors.New("pool dialer override unsupported")
+			}
 		}
 		tag := fmt.Sprintf("hurdly-pool-%d", i)
 		value["tag"] = tag
 		outbounds = append(outbounds, value)
 		poolTags[name] = tag
 	}
-	data, err := json.Marshal(map[string]any{"log": map[string]any{"disabled": true}, "inbounds": inbounds, "outbounds": outbounds, "route": map[string]any{"final": "hurdly-dispatch"}})
+	data, err := json.Marshal(map[string]any{"log": map[string]any{"disabled": true}, "inbounds": inbounds, "outbounds": outbounds, "route": map[string]any{"final": "hurdly-dispatch", "auto_detect_interface": hasTUN}})
 	if err != nil {
 		return nil, errors.New("invalid portable configuration")
 	}
