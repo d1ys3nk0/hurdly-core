@@ -8,7 +8,7 @@ import (
 
 func TestVersionCommand(t *testing.T) {
 	cmd := exec.Command("go", "run", ".", "version")
-	out, err := cmd.CombinedOutput()
+	out, err := cmd.Output()
 	if err != nil {
 		t.Fatalf("version command: %v: %s", err, out)
 	}
