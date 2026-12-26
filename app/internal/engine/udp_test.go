@@ -1025,12 +1025,15 @@ func TestUDPFailedHandoffReleasesLoadAndRecoveryUsesHealthyExit(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	deadID, healthyID := nodes[0].ID, nodes[1].ID
+	healthy := b
 	if deadID < healthyID {
 		a.stop()
 	} else {
 		deadID, healthyID = healthyID, deadID
+		healthy = a
 		b.stop()
 	}
+	healthyBefore := healthy.Relayed.Load()
 	// The first stale selection fails; it must not be replayed on the other exit.
 	if err = exchangeUDPAssociation(addr, a.EchoAddress); err == nil {
 		t.Fatal("failed exit unexpectedly replied")
@@ -1055,6 +1058,9 @@ func TestUDPFailedHandoffReleasesLoadAndRecoveryUsesHealthyExit(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("missing second selection")
+	}
+	if got := healthy.Relayed.Load(); got != healthyBefore {
+		t.Fatalf("failed payload was replayed on healthy exit: before=%d after=%d", healthyBefore, got)
 	}
 	if err = rt.Resurvey(context.Background(), "p"); err != nil {
 		t.Fatal(err)
