@@ -20,7 +20,7 @@ The image was built using `docker build -t hurdly23udp6d51:fixture --build-arg R
 
 A separate disposable Ubuntu guest with native Docker 29.1.3 loaded that image using `docker save` and `docker load`. Its image ID was `sha256:f99876c348666dbdaab03aaa252a638cb9889e36ec6dd250bfc9815a6cb1bade`; both root filesystem layer digests and revision labels matched the source image. Docker did not assign published ports to the internal-only bridge. The gateway was therefore attached to Docker's ordinary bridge for loopback publication and to the internal fixture bridge for the origin and upstream. The origin and upstream remained solely on the internal bridge. No external traffic was generated.
 
-Guest-local connections to `127.0.0.1:18080` and `127.0.0.1:11080` returned distinct forwarding, CONNECT, and SOCKS TCP markers. Two simultaneously open SOCKS UDP associations echoed different markers through published `127.0.0.1:30000` and `:30001`; a separate sequential test demonstrated reuse of port 30000 after closing its control connection. Authenticated `hurdly status` reported `running: true`, pool `ready: true`, server `available: true`, and `source_failures: 0`. Its `blocked_reasons.pool_unavailable` counter was 1 from an earlier startup attempt and is not a current readiness state. A separate same-image watchdog reported `success` and HTTP 200; with the gateway stopped it reported `failed` and exited 1. Starting the gateway again restored all four transfer types and relay reuse. This restart used the still-present source file and does not establish a cached subscription restart. The guest loopback test does not establish reachability from the Mac host or another machine.
+Guest-local connections to `127.0.0.1:18080` and `127.0.0.1:11080` returned distinct forwarding, CONNECT, and SOCKS TCP markers. Two simultaneously open SOCKS UDP associations echoed different markers through published `127.0.0.1:30000` and `:30001`; a separate sequential test demonstrated reuse of port 30000 after closing its control connection. Authenticated `hurdly status` reported `running: true`, pool `ready: true`, server `available: true`, and `source_failures: 0`. Its `blocked_reasons.pool_unavailable` counter was 1 from an earlier startup attempt and is not a current readiness state. A separate same-image watchdog reported `success` and HTTP 200; with the gateway stopped it reported `failed` and exited 1. Starting the gateway again restored all four transfer types and relay reuse. That restart used the still-present source file; the separate cached subscription test is described below. The guest loopback test does not establish reachability from the Mac host or another machine.
 
 The following fixture inputs and commands reproduce the shape of the guest test on an isolated Linux Docker host with the required image and Python 3. Use a disposable environment, ensure the chosen subnet and ports are free, and set `D` to its Docker command. The source and token are synthetic. The temporary directory and all names below belong solely to this fixture.
 
@@ -126,3 +126,34 @@ for i in range(2):
 print("simultaneous UDP relays",[x[2] for x in sessions]);assert {x[2][1] for x in sessions}=={30000,30001}
 for s,u,_ in sessions:s.close();u.close()
 ```
+
+## Cached subscription restart
+
+A separate extension of the guest fixture replaced the inline source with `https://172.30.94.5:8443/sub`, served by a task-owned Python HTTPS container on the internal bridge. Its body was the same synthetic SOCKS URL. A one-day self-signed certificate with IP subject alternative name `172.30.94.5` was mounted into the gateway and selected with `SSL_CERT_FILE`. The gateway used `HURDLY_SOURCE_STATE_FILE=/state/sources.json` with an existing UID 65532 directory mode 0700. After initial qualification and successful transfers, status showed ready and zero source failures; the state file existed with UID 65532 and mode 0600.
+
+The gateway was stopped with Docker's normal SIGTERM, then the HTTPS feed was stopped. The unchanged gateway restarted with the same state and source URL while the origin and SOCKS fixture remained running. The upstream log recorded new TCP and UDP connections to the health origin after restart, before the client transfers. HTTP forwarding, CONNECT, SOCKS TCP and UDP markers then passed again. Status showed pool ready and server available, with `source_failures: 1` reflecting the unavailable feed. This demonstrates requalification and transfer from restored inventory in this bounded fixture; it does not prove that stale cached inventory alone qualifies a member or establish production subscription recovery.
+
+For this extension, before creating the gateway, generate a fixture certificate and source feed in the same disposable directory:
+
+```sh
+mkdir -p state feed
+sudo chown 65532:65532 state
+chmod 700 state
+openssl req -x509 -newkey rsa:2048 -nodes -keyout feed/key.pem -out feed/cert.pem -days 1 -subj /CN=172.30.94.5 -addext subjectAltName=IP:172.30.94.5
+cp source.txt feed/sub
+printf '%s\n' https://172.30.94.5:8443/sub > source.txt
+```
+
+Save this as `feed/server.py`:
+
+```python
+import http.server, ssl, os
+os.chdir('/feed')
+s = http.server.ThreadingHTTPServer(('0.0.0.0', 8443), http.server.SimpleHTTPRequestHandler)
+c = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+c.load_cert_chain('cert.pem', 'key.pem')
+s.socket = c.wrap_socket(s.socket, server_side=True)
+s.serve_forever()
+```
+
+Start the feed with `docker run -d --name h23-feed --network hurdly23udp6d51 --ip 172.30.94.5 -v "$PWD/feed:/feed:ro" python:3.12-alpine python /feed/server.py`. Add `-e HURDLY_SOURCE_STATE_FILE=/state/sources.json -e SSL_CERT_FILE=/config/feed/cert.pem -v "$PWD/state:/state"` to the gateway command above. After verifying initial readiness and the state file, stop the gateway, stop the feed, start the gateway again, inspect fresh upstream health connections and rerun the client and status commands. Remove `h23-feed` with the other named fixture containers during cleanup.
