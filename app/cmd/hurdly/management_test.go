@@ -605,6 +605,22 @@ func TestReloadRevokesOnlyEstablishedDirectFallback(t *testing.T) {
 	}
 	defer rt.Close()
 	defer stop()
+	client, e := management.NewClient(controlAddr, token)
+	if e != nil {
+		t.Fatal(e)
+	}
+	eventCtx, cancelEvents := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancelEvents()
+	stream, e := client.Do(eventCtx, "GET", "/v1/events", nil)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer stream.Body.Close()
+	events := json.NewDecoder(stream.Body)
+	var event management.Event
+	if e = events.Decode(&event); e != nil || event.Type != "snapshot" {
+		t.Fatalf("initial event: %+v %v", event, e)
+	}
 	conn, e := net.DialTimeout("tcp", proxyAddr, time.Second)
 	if e != nil {
 		t.Fatal(e)
@@ -633,10 +649,10 @@ func TestReloadRevokesOnlyEstablishedDirectFallback(t *testing.T) {
 	if e != nil || directResp.StatusCode != 200 {
 		t.Fatalf("direct connect: %v %v", directResp, e)
 	}
-	client, e := management.NewClient(controlAddr, token)
-	if e != nil {
-		t.Fatal(e)
+	if e = events.Decode(&event); e != nil || event.Type != "update" {
+		t.Fatalf("fallback activation event: %+v %v", event, e)
 	}
+
 	status, e := client.Do(context.Background(), "GET", "/v1/status", nil)
 	if e != nil {
 		t.Fatal(e)
@@ -680,6 +696,9 @@ func TestReloadRevokesOnlyEstablishedDirectFallback(t *testing.T) {
 	res.Body.Close()
 	if res.StatusCode != 200 {
 		t.Fatal(res.Status)
+	}
+	if e = events.Decode(&event); e != nil || event.Type != "update" {
+		t.Fatalf("fallback revocation event: %+v %v", event, e)
 	}
 	_, _ = direct.Write([]byte("direct"))
 	select {
