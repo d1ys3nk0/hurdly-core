@@ -1,0 +1,14 @@
+{
+  "sources": [{"name": "subscription", "path": "secrets/nodes.json"}],
+  "health_profiles": [{
+    "name": "standard", "rounds": 3, "successes": 2,
+    "targets": [{"url": "https://replace-me.invalid/health", "bytes": 1}],
+    "udp": {"mode": "auto"}
+  }],
+  "pools": [{"name": "gateway", "sources": ["subscription"], "health_profile": "standard"}],
+  "policies": [{"name": "gateway", "fallback": "block"}],
+  "listeners": [
+    {"name": "http", "type": "http", "listen": "0.0.0.0:8080", "pool": "gateway", "policy": "gateway", "allowed_sources": ["127.0.0.0/8"]},
+    {"name": "socks", "type": "socks5", "listen": "0.0.0.0:1080", "udp": true, "pool": "gateway", "policy": "gateway", "allowed_sources": ["127.0.0.0/8"]}
+  ]
+}

@@ -16,6 +16,8 @@ The Go module and pinned engine require Go 1.26.
 
 The CLI provides `version`, `run`, `check`, `watchdog`, `live`, `status`, `pools`, `servers`, `events`, `select`, `resurvey`, `diagnose`, and `reload`. See [management controls](app/docs/management.md) for control commands.
 
+Generate a portable configuration with automatic UDP checks using `hurdly config init --udp > gateway.json`. Set the subscription path and TCP health target in the generated file before running `hurdly check gateway.json`. See [UDP qualification](app/docs/udp.md) for transport admission and [Docker gateway](app/docs/docker-gateway.md) for container setup.
+
 ## Integration
 
 The portable Go API is available at `github.com/d1ys3nk0/hurdly-core/app/core`: call `core.Load(path)`, `core.Validate(config)`, and `core.Start(ctx, config)`, then close the returned runtime. The configuration path resolves relative source files against its directory. Build with the same `with_quic,with_utls` tags as the CLI.

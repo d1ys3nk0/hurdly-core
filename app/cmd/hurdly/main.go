@@ -20,6 +20,12 @@ var version = "dev"
 func main() {
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
+		case "config":
+			if err := runConfigInit(os.Args[2:], os.Stdout, os.Stderr); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(2)
+			}
+			return
 		case "watchdog":
 			ctx, cancel := signalContext()
 			code := runWatchdog(ctx, os.Args[2:], os.Stdout, os.Stderr)
@@ -53,7 +59,7 @@ func main() {
 		return
 	}
 	if len(os.Args) != 3 || os.Args[1] != "run" {
-		fmt.Fprintln(os.Stderr, "usage: hurdly version | hurdly run CONFIG.json | hurdly check CONFIG.json")
+		fmt.Fprintln(os.Stderr, "usage: hurdly version | hurdly run CONFIG.json | hurdly check CONFIG.json | hurdly config init --udp")
 		os.Exit(2)
 	}
 	if err := run(os.Args[2]); err != nil {
