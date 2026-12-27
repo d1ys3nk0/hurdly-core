@@ -231,7 +231,9 @@ func (m *managedRuntime) UpdateOverrides(_ context.Context, update management.Ov
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if err := m.router.Update(update.Policy, update.Rules); err != nil {
+	if err := m.runtime.ReloadPolicy(func(before func()) error {
+		return m.router.UpdateBeforePublish(update.Policy, update.Rules, before)
+	}); err != nil {
 		return err
 	}
 	m.hub.Publish()

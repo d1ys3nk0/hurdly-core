@@ -93,6 +93,11 @@ func (d *Dispatcher) Decide(inbound, destination string) Decision {
 // Update atomically replaces a policy's overrides and persists them before publication.
 // An empty list removes the override. Invalid updates leave disk and runtime unchanged.
 func (d *Dispatcher) Update(policy string, rules []config.Rule) error {
+	return d.UpdateBeforePublish(policy, rules, nil)
+}
+
+// UpdateBeforePublish invokes before after validation and persistence, before publication.
+func (d *Dispatcher) UpdateBeforePublish(policy string, rules []config.Rule, before func()) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	next := make(map[string][]config.Rule, len(d.overrides)+1)
@@ -130,6 +135,9 @@ func (d *Dispatcher) Update(policy string, rules []config.Rule) error {
 		if err := writeState(d.path, data); err != nil {
 			return err
 		}
+	}
+	if before != nil {
+		before()
 	}
 	d.overrides = next
 	d.generation++

@@ -692,6 +692,153 @@ func TestReloadRevokesOnlyEstablishedDirectFallback(t *testing.T) {
 	}
 }
 
+func TestOverrideRevokesEstablishedDirectFallback(t *testing.T) {
+	origin, e := net.Listen("tcp4", "127.0.0.1:0")
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer origin.Close()
+	received := make(chan string, 4)
+	go func() {
+		for {
+			c, e := origin.Accept()
+			if e != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				b := make([]byte, 64)
+				for {
+					n, e := c.Read(b)
+					if n > 0 {
+						received <- string(b[:n])
+					}
+					if e != nil {
+						return
+					}
+				}
+			}()
+		}
+	}()
+	free := func() string {
+		l, e := net.Listen("tcp4", "127.0.0.1:0")
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer l.Close()
+		return l.Addr().String()
+	}
+	proxyAddr, directAddr, controlAddr := free(), free(), free()
+	dir := t.TempDir()
+	t.Setenv("HURDLY_OVERRIDES_FILE", filepath.Join(dir, "overrides.json"))
+	token := strings.Repeat("t", 32)
+	tokenFile := filepath.Join(dir, "token")
+	if e = os.WriteFile(tokenFile, []byte(token), 0600); e != nil {
+		t.Fatal(e)
+	}
+	t.Setenv("HURDLY_CONTROL_TOKEN_FILE", tokenFile)
+	t.Setenv("HURDLY_CONTROL_ADDRESS", controlAddr)
+	path := filepath.Join(dir, "config.json")
+	content := func(policy string) string {
+		return fmt.Sprintf(`{"sources":[{"name":"s","path":"missing"}],"health_profiles":[{"name":"h","rounds":1,"successes":1}],"pools":[{"name":"p","sources":["s"],"health_profile":"h"}],"policies":[{"name":"r",%s},{"name":"d","default_action":"direct"}],"listeners":[{"name":"l","type":"http","listen":%q,"pool":"p","policy":"r","allowed_sources":["127.0.0.0/8"]},{"name":"d","type":"http","listen":%q,"pool":"p","policy":"d","allowed_sources":["127.0.0.0/8"]}]}`, policy, proxyAddr, directAddr)
+	}
+	if e = os.WriteFile(path, []byte(content(`"kill_switch":false,"fallback":"direct"`)), 0600); e != nil {
+		t.Fatal(e)
+	}
+	cfg, e := config.Load(path)
+	if e != nil {
+		t.Fatal(e)
+	}
+	rt, stop, e := startManaged(context.Background(), path, cfg)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer rt.Close()
+	defer stop()
+	conn, e := net.DialTimeout("tcp", proxyAddr, time.Second)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(4 * time.Second))
+	fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", origin.Addr(), origin.Addr())
+	resp, e := http.ReadResponse(bufio.NewReader(conn), nil)
+	if e != nil || resp.StatusCode != 200 {
+		t.Fatalf("connect: %v %v", resp, e)
+	}
+	_, _ = conn.Write([]byte("before"))
+	select {
+	case <-received:
+	case <-time.After(time.Second):
+		t.Fatal("fallback did not reach origin")
+	}
+	direct, e := net.DialTimeout("tcp", directAddr, time.Second)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer direct.Close()
+	_ = direct.SetDeadline(time.Now().Add(4 * time.Second))
+	fmt.Fprintf(direct, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", origin.Addr(), origin.Addr())
+	directResp, e := http.ReadResponse(bufio.NewReader(direct), nil)
+	if e != nil || directResp.StatusCode != 200 {
+		t.Fatalf("direct connect: %v %v", directResp, e)
+	}
+	client, e := management.NewClient(controlAddr, token)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = os.WriteFile(path, []byte("{"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	bad, e := client.Do(context.Background(), "POST", "/v1/reload", nil)
+	if e != nil {
+		t.Fatal(e)
+	}
+	bad.Body.Close()
+	if bad.StatusCode == 200 {
+		t.Fatal("invalid reload succeeded")
+	}
+	_, _ = conn.Write([]byte("still"))
+	select {
+	case got := <-received:
+		if got != "still" {
+			t.Fatalf("unexpected payload %q", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("failed reload closed fallback")
+	}
+	res, e := client.Do(context.Background(), "POST", "/v1/overrides", strings.NewReader(`{"policy":"r","rules":[{"cidr":"127.0.0.0/8","action":"block"}]}`))
+	if e != nil {
+		t.Fatal(e)
+	}
+	res.Body.Close()
+	if res.StatusCode != 200 {
+		t.Fatal(res.Status)
+	}
+	_, _ = direct.Write([]byte("direct"))
+	select {
+	case got := <-received:
+		if got != "direct" {
+			t.Fatalf("unexpected payload %q", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("explicit direct closed on reload")
+	}
+	_, _ = conn.Write([]byte("after"))
+	select {
+	case got := <-received:
+		t.Fatalf("fallback survived enabled reload: %q", got)
+	case <-time.After(300 * time.Millisecond):
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+	var one [1]byte
+	if _, err := conn.Read(one[:]); err == nil {
+		t.Fatal("fallback connection remained open after reload")
+	} else if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
+		t.Fatal("fallback connection did not close after reload")
+	}
+}
+
 func TestStatusEffectiveFallbackByInbound(t *testing.T) {
 	free := func() string {
 		l, e := net.Listen("tcp4", "127.0.0.1:0")
