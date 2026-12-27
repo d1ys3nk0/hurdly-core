@@ -397,6 +397,65 @@ func TestFallbackCapture(t *testing.T) {
 		}
 		checkNoDirect("invalid-reload-marker")
 
+		fallbackPolicy := *cfg
+		fallbackPolicy.Policies = []config.Policy{{Name: "p", Fallback: "direct"}}
+		if e = rt.ReloadPolicy(func(before func()) error { return router.ReloadBeforePublish(&fallbackPolicy, before) }); e != nil {
+			t.Fatal(e)
+		}
+		unhealthy.Store(true)
+		if e = rt.Resurvey(context.Background(), "p"); e != nil {
+			t.Fatal(e)
+		}
+		wait(0)
+		if e = dial("fallback-before-recovery"); e != nil {
+			t.Fatal(e)
+		}
+		timer := time.NewTimer(time.Second)
+		foundFallback := false
+	fallbackCapture:
+		for {
+			select {
+			case p := <-packets:
+				if captureDestination(p, "ipv4", "tcp", port, []byte("fallback-before-recovery")) {
+					foundFallback = true
+					break fallbackCapture
+				}
+			case <-timer.C:
+				break fallbackCapture
+			}
+		}
+		timer.Stop()
+		if !foundFallback || dropped.Load() != 0 {
+			t.Fatal("fallback marker not captured")
+		}
+		select {
+		case got := <-arrived:
+			t.Fatalf("fallback also reached proxy: %q", got)
+		default:
+		}
+		unhealthy.Store(false)
+		if e = rt.Resurvey(context.Background(), "p"); e != nil {
+			t.Fatal(e)
+		}
+		wait(1)
+		if e = dial("proxy-after-fallback"); e != nil {
+			t.Fatal(e)
+		}
+		select {
+		case got := <-arrived:
+			if got != "proxy-after-fallback\n" {
+				t.Fatalf("proxy got %q", got)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("recovered proxy did not receive marker")
+		}
+		checkNoDirect("proxy-after-fallback")
+		select {
+		case got := <-arrived:
+			t.Fatalf("duplicate proxy payload: %q", got)
+		default:
+		}
+
 		if e = rt.Close(); e != nil {
 			t.Fatal(e)
 		}
