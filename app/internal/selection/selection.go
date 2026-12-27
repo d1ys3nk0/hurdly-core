@@ -14,6 +14,9 @@ import (
 
 var ErrUnavailable = errors.New("qualified pool member unavailable")
 
+// ErrRestricted means selection requirements prevent routing even if a pool member exists.
+var ErrRestricted = errors.New("selection requirements not satisfied")
+
 type Selector struct {
 	mu            sync.Mutex
 	pinMu         sync.Mutex

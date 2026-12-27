@@ -3,6 +3,7 @@ package selection_test
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -105,8 +106,8 @@ func TestStickyFailureExpiryAndConcurrency(t *testing.T) {
 		if again.ID() != a.ID() {
 			t.Fatalf("%s reconnect changed assignment", mode)
 		}
-		if _, _, err := sel.AcquireFlow(selection.Flow{}); err == nil {
-			t.Fatalf("%s accepted missing key", mode)
+		if _, _, err := sel.AcquireFlow(selection.Flow{}); err == nil || errors.Is(err, selection.ErrUnavailable) {
+			t.Fatalf("%s missing key must not be reported as exhausted pool: %v", mode, err)
 		}
 	}
 	normal, _ := selection.New("sticky", p, candidates)

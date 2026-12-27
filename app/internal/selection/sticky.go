@@ -48,7 +48,7 @@ func (s *Selector) ConfigureSticky(key string, strict bool, ttl time.Duration, l
 func (s *Selector) selectSticky(f Flow) (candidateroute.Candidate, error) {
 	st := &s.sticky
 	if st.entries == nil {
-		return candidateroute.Candidate{}, ErrUnavailable
+		return candidateroute.Candidate{}, ErrRestricted
 	}
 	source := ""
 	if f.Source.IsValid() {
@@ -77,7 +77,7 @@ func (s *Selector) selectSticky(f Flow) (candidateroute.Candidate, error) {
 		}
 	}
 	if key == "" {
-		return candidateroute.Candidate{}, ErrUnavailable
+		return candidateroute.Candidate{}, ErrRestricted
 	}
 	now := time.Now()
 	for k, a := range st.entries {
@@ -106,10 +106,13 @@ func (s *Selector) selectSticky(f Flow) (candidateroute.Candidate, error) {
 			}
 		}
 		if st.strict {
-			return candidateroute.Candidate{}, ErrUnavailable
+			return candidateroute.Candidate{}, ErrRestricted
 		}
 	}
-	if len(eligible) == 0 || (!exists && len(st.entries) >= st.limit) {
+	if !exists && len(st.entries) >= st.limit {
+		return candidateroute.Candidate{}, ErrRestricted
+	}
+	if len(eligible) == 0 {
 		return candidateroute.Candidate{}, ErrUnavailable
 	}
 	id := eligible[s.next%uint64(len(eligible))]

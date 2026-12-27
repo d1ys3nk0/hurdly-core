@@ -113,7 +113,7 @@ func (d *portableDispatcher) NewConnection(ctx context.Context, conn net.Conn, m
 		}
 		if err != nil {
 			release()
-			if d.directFallback(decision) {
+			if errors.Is(err, selection.ErrUnavailable) && d.directFallback(decision) {
 				d.directTCP(ctx, conn, m, close, decision)
 				return
 			}
@@ -358,7 +358,7 @@ allowed:
 		}
 		if err != nil {
 			release()
-			if d.directFallback(decision) {
+			if errors.Is(err, selection.ErrUnavailable) && d.directFallback(decision) {
 				d.directUDP(ctx, conn, m, close, decision)
 				return
 			}
