@@ -7,6 +7,7 @@ This release improves resilient proxy selection, subscription handling, access c
 - Proxy fallback defaults to `block`. Set a policy’s `fallback` to `direct` only when direct egress is acceptable. The legacy `kill_switch: false` alone no longer enables direct fallback; `kill_switch: true` with `fallback: direct` is invalid. Remove the legacy field in new configurations. Core does not provide an OS-level kill switch. See [fallback](app/docs/fallback.md).
 - Management responses no longer include legacy `kill_switch` fields. Consumers should read the configured and effective fallback fields instead.
 - HTTP source CIDR restrictions now reject unauthorized connections before CONNECT is acknowledged. Check the peer address seen through your container network and adjust `allowed_sources` as needed.
+- A standalone gateway with persistent source state holds a private `<state-file>.gateway.lock` for its lifetime. A second gateway using that state path exits before serving traffic. Keep the lock file in the state directory across restarts.
 - On Linux and macOS, private metrics sockets use a persistent `<socket>.lock` file alongside the socket. The directory must be private and writable. Recorded stale sockets recover after a crash; unmarked legacy sockets require manual removal after confirming their owner has stopped. See [monitoring](app/docs/monitoring.md).
 
 ## Improvements
