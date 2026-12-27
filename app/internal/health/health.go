@@ -23,6 +23,16 @@ import (
 // the candidate or its configuration changes, so cached results cannot cross generations.
 type Route struct{ outbound adapter.Outbound }
 
+// NewDirectReference creates a monitor-only route using the host network.
+// Never expose this route to proxy client selection.
+func NewDirectReference() *Route { return &Route{directOutbound{}} }
+
+type directOutbound struct{ adapter.Outbound }
+
+func (directOutbound) DialContext(ctx context.Context, network string, address M.Socksaddr) (net.Conn, error) {
+	return (&net.Dialer{}).DialContext(ctx, network, address.String())
+}
+
 func NewRoute(out adapter.Outbound) (*Route, error) {
 	if out == nil {
 		return nil, errors.New("missing candidate outbound")
@@ -50,6 +60,9 @@ type Profile struct {
 	Name              string
 	Rounds, Successes int
 	Targets           []Target
+	AnyRequired       bool
+	DirectReference   bool
+	DynamicRanking    bool
 	UDP               *UDPProbe
 }
 type Measurement struct {
@@ -143,9 +156,21 @@ func (m *Monitor) Evaluate(ctx context.Context, route *Route, p Profile, freshne
 				successes++
 			}
 		}
-		if t.Required && successes < p.Successes {
+		if t.Required && !p.AnyRequired && successes < p.Successes {
 			d.Eligible = false
 		}
+	}
+	if p.AnyRequired {
+		successes := 0
+		for round := 0; round < p.Rounds; round++ {
+			for i, target := range p.Targets {
+				if target.Required && d.Results[i][round].OK {
+					successes++
+					break
+				}
+			}
+		}
+		d.Eligible = successes >= p.Successes
 	}
 	if p.UDP != nil && d.Eligible {
 		successes := 0
@@ -174,10 +199,15 @@ func ValidateProfile(p Profile) error {
 			return errors.New("invalid UDP probe")
 		}
 	}
+	required := false
 	for _, t := range p.Targets {
+		required = required || t.Required
 		if err := validate(t.Probe); err != nil {
 			return err
 		}
+	}
+	if p.AnyRequired && !required {
+		return errors.New("any-required profile needs a required target")
 	}
 	return nil
 }

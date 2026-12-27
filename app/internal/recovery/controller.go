@@ -85,19 +85,24 @@ func recheck(ctx context.Context, p *pool.Pool, cfg pool.Config, bound []candida
 	for r := range results {
 		p.RecordProbe(r.decision)
 		if r.err == nil {
+			if cfg.Profile.DynamicRanking {
+				p.RecordCandidateProbe(r.id, r.decision)
+			}
 			decisions[r.id] = r.decision
 			valid[r.id] = true
 		}
 	}
 	candidateErr := candidateCtx.Err()
 	result.Complete = candidateErr == nil && attempted > 0 && len(decisions) == attempted
-	allFailed := result.Complete
-	for _, d := range decisions {
-		if d.Eligible {
+	allFailed := result.Complete && len(snap.Active) > 0
+	active := make(map[string]bool, len(snap.Active))
+	for _, member := range snap.Active {
+		active[member.ID] = true
+		if d, ok := decisions[member.ID]; !ok || d.Eligible {
 			allFailed = false
-			break
 		}
 	}
+	activeAllFailed := allFailed
 	result.AllFailed = allFailed
 	var confirmationErr error
 	if ref.Enabled && allFailed {
@@ -148,7 +153,7 @@ func recheck(ctx context.Context, p *pool.Pool, cfg pool.Config, bound []candida
 		rr := <-refDone
 		confirmed := make(map[string]health.Decision)
 		for v := range results {
-			if v.err == nil {
+			if v.err == nil && active[v.id] {
 				confirmed[v.id] = v.d
 			}
 		}
@@ -161,7 +166,7 @@ func recheck(ctx context.Context, p *pool.Pool, cfg pool.Config, bound []candida
 		}
 		if rr.err == nil {
 			result.Reference = &rr.d
-			result.AllFailed = len(confirmed) == attempted && confirmedByReference(confirmed, rr.d, cfg.Profile)
+			result.AllFailed = len(confirmed) == len(active) && confirmedByReference(confirmed, rr.d, cfg.Profile)
 		}
 	}
 
@@ -175,7 +180,7 @@ func recheck(ctx context.Context, p *pool.Pool, cfg pool.Config, bound []candida
 			result.Assessments[m.ID] = health.Healthy
 			continue
 		}
-		if candidateErr == nil && corroborated(d, decisions, m.ID, cfg.Profile) {
+		if candidateErr == nil && !(ref.Enabled && activeAllFailed) && corroborated(d, decisions, m.ID, cfg.Profile) {
 			result.Assessments[m.ID] = health.CandidatePathFailed
 			result.Lost = append(result.Lost, m.ID)
 		} else {
@@ -197,6 +202,34 @@ func recheck(ctx context.Context, p *pool.Pool, cfg pool.Config, bound []candida
 }
 
 func corroborated(d health.Decision, all map[string]health.Decision, id string, profile health.Profile) bool {
+	if profile.AnyRequired {
+		comparable := 0
+		for round := 0; round < profile.Rounds; round++ {
+			candidateOK, referenceOK := false, false
+			for i, target := range profile.Targets {
+				if !target.Required {
+					continue
+				}
+				if i >= len(d.Results) || round >= len(d.Results[i]) {
+					return false
+				}
+				v := d.Results[i][round]
+				if v.OK {
+					candidateOK = true
+					break
+				}
+				for other, peer := range all {
+					if other != id && i < len(peer.Results) && round < len(peer.Results[i]) && overlap(v, peer.Results[i][round]) && peer.Results[i][round].OK {
+						referenceOK = true
+					}
+				}
+			}
+			if candidateOK || referenceOK {
+				comparable++
+			}
+		}
+		return !d.Eligible && comparable >= profile.Successes
+	}
 	failed := false
 	for i, target := range profile.Targets {
 		if !target.Required {

@@ -56,6 +56,8 @@ func (c *Controller) Step(ctx context.Context) error {
 		return nil
 	}
 	c.next = now.Add(c.interval)
+	c.pool.RecoveryStarted()
+	defer c.pool.RecoveryCompleted()
 	skip := make(map[string]bool, len(c.quarantine))
 	for id := range c.quarantine {
 		skip[id] = true
@@ -85,8 +87,26 @@ func (c *Controller) Step(ctx context.Context) error {
 				c.failedRounds = 0
 				return err
 			}
-			for _, id := range ids {
-				c.quarantine[id] = time.Now().Add(c.cooldown)
+			// Confirmed full loss calls for a fresh survey of the entire inventory,
+			// including candidates previously placed on cooldown.
+			if err = c.pool.Survey(ctx, c.cfg, c.bound); err != nil {
+				c.failedRounds = 0
+				return err
+			}
+			qualified := make(map[string]bool)
+			snap := c.pool.Snapshot()
+			for _, member := range snap.Active {
+				qualified[member.ID] = true
+			}
+			for _, member := range snap.Reserve {
+				qualified[member.ID] = true
+			}
+			for _, candidate := range c.bound {
+				if qualified[candidate.ID()] {
+					delete(c.quarantine, candidate.ID())
+				} else {
+					c.quarantine[candidate.ID()] = time.Now().Add(c.cooldown)
+				}
 			}
 			c.failedRounds = 0
 		}

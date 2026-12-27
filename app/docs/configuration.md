@@ -1,6 +1,6 @@
 # Portable configuration
 
-`hurdly check CONFIG.json` validates a portable Hurdly configuration without starting the engine. `hurdly run` still accepts the separate sing-box JSON format; portable configuration is not yet activated or enforced by the runtime. The examples describe configuration only and do not provide Docker deployment or working source files.
+`hurdly check CONFIG.json` validates a portable Hurdly configuration without starting the engine. `hurdly run` still accepts the separate sing-box JSON format; portable configuration is loaded by the runtime. See the Docker gateway guide for deployment and working source configuration.
 
 The input must be one JSON object no larger than 1 MiB, with no unknown or duplicate fields and at most 64 nested levels. Relative source paths resolve against the configuration file's directory. Validation does not read those files.
 
@@ -10,8 +10,12 @@ The input must be one JSON object no larger than 1 MiB, with no unknown or dupli
 - `policies` have unique names. `kill_switch` defaults to true. Optional `fallback` is `block` or `direct`; direct requires an explicitly disabled kill switch. Omitting fallback does not authorize direct fallback.
 - Each listener references a pool and a policy independently. Names and socket addresses must be unique. Types are `http`, `socks5`, and `tun`; HTTP and SOCKS5 use an IP literal and port in `listen`, while at most one TUN listener may omit it. Wildcard addresses conflict with any address on the same port. UDP is permitted only for SOCKS5 and TUN. A proxy listener using username affinity must enable `authentication`; TUN cannot use username affinity.
 
-These fields express validation intent only. Authentication, UDP forwarding, affinity, fallback and kill-switch enforcement are future runtime work. Do not rely on this check for traffic protection.
+Validation checks the declared structure without proving that external destinations are reachable.
 
-A health profile may include `targets`, each with an HTTP(S) `url`, expected body `bytes`, optional `status` (default 200), `timeout_ms` (default 5000, maximum 600000), and `required` (default true). For a range request, specify both `range` and the exact expected `content_range`. Required targets each need the profile's number of successful rounds; optional targets are measured without affecting eligibility. Profiles without targets remain valid for compatibility but cannot yet be evaluated. The runtime does not schedule these profiles yet.
+A health profile may include `targets`, each with an HTTP(S) `url`, expected body `bytes`, optional `status` (default 200), `timeout_ms` (default 5000, maximum 600000), and `required` (default true). For a range request, specify both `range` and the exact expected `content_range`. Required targets each need the profile's number of successful rounds; optional targets are measured without affecting eligibility. Profiles without targets remain valid for compatibility but cannot yet be evaluated. Profiles with targets are scheduled for candidate qualification and recovery.
 
 Health profiles support at most 100 rounds and 100 targets. Measurement reuse retains at most 1024 entries per monitor; a zero freshness setting disables storage and reuse. Candidate and reference comparisons require the caller to supply equivalent, fresh independent measurements; provider-wide arbitration is handled by recovery policy.
+
+A health profile may opt into `any_required`, which counts a round as successful when any required target passes. `direct_reference` permits independent checks over the host network for recovery only. This reference never handles client traffic. `dynamic_ranking` updates the fastest strategy using recent successful transfer times. These fields default to false.
+
+When `direct_reference` is enabled, three consecutive complete failures confirmed by a healthy reference trigger a fresh survey of all candidates. When providers also fail, recovery continues checking without assuming that every candidate is broken.

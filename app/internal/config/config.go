@@ -20,15 +20,19 @@ import (
 const maxSize = 1 << 20
 
 type Source struct {
-	Name string `json:"name"`
-	Path string `json:"path"`
+	Name        string `json:"name"`
+	Path        string `json:"path"`
+	SkipInvalid bool   `json:"skip_invalid,omitempty"`
 }
 type HealthProfile struct {
-	Name      string          `json:"name"`
-	Rounds    int             `json:"rounds"`
-	Successes int             `json:"successes"`
-	Targets   []HealthTarget  `json:"targets,omitempty"`
-	UDP       *HealthUDPProbe `json:"udp,omitempty"`
+	Name            string          `json:"name"`
+	Rounds          int             `json:"rounds"`
+	Successes       int             `json:"successes"`
+	Targets         []HealthTarget  `json:"targets,omitempty"`
+	AnyRequired     bool            `json:"any_required,omitempty"`
+	DirectReference bool            `json:"direct_reference,omitempty"`
+	DynamicRanking  bool            `json:"dynamic_ranking,omitempty"`
+	UDP             *HealthUDPProbe `json:"udp,omitempty"`
 }
 
 type HealthUDPProbe struct {
@@ -51,7 +55,7 @@ type HealthTarget struct {
 }
 
 func (h HealthProfile) Profile() health.Profile {
-	p := health.Profile{Name: h.Name, Rounds: h.Rounds, Successes: h.Successes}
+	p := health.Profile{Name: h.Name, Rounds: h.Rounds, Successes: h.Successes, AnyRequired: h.AnyRequired, DirectReference: h.DirectReference, DynamicRanking: h.DynamicRanking}
 	if h.UDP != nil {
 		timeout := h.UDP.TimeoutMS
 		if timeout == 0 {

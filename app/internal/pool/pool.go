@@ -60,20 +60,22 @@ func freshEvaluator(m *health.Monitor) evaluator {
 }
 
 type Pool struct {
-	mu                   sync.RWMutex
-	snapshot             Snapshot
-	probeCompleted       time.Time
-	probeFailures        uint64
-	running              bool
-	udpEpoch             uint64
-	udpMu                sync.Mutex
-	udpWG                sync.WaitGroup
-	udpClosed            bool
-	udpNext              uint64
-	udpCancels           map[uint64]context.CancelFunc
-	routes               map[string]*health.Route
-	profile              health.Profile
-	minimum, activeLimit int
+	mu                                 sync.RWMutex
+	snapshot                           Snapshot
+	probeCompleted                     time.Time
+	probeFailures                      uint64
+	running                            bool
+	udpEpoch                           uint64
+	udpMu                              sync.Mutex
+	udpWG                              sync.WaitGroup
+	udpClosed                          bool
+	udpNext                            uint64
+	udpCancels                         map[uint64]context.CancelFunc
+	routes                             map[string]*health.Route
+	profile                            health.Profile
+	history                            map[string][]time.Duration
+	recoveryStarted, recoveryCompleted time.Time
+	minimum, activeLimit               int
 }
 
 func (p *Pool) Snapshot() Snapshot {
@@ -116,6 +118,73 @@ func (p *Pool) RecordProbe(d health.Decision) {
 		}
 	}
 	p.probeCompleted = completed
+}
+
+// RecordCandidateProbe updates the rolling transfer median for a currently active member.
+func (p *Pool) RecordCandidateProbe(id string, d health.Decision) {
+	if !d.Eligible {
+		return
+	}
+	var durations []time.Duration
+	for _, target := range d.Results {
+		for _, sample := range target {
+			if sample.OK && sample.Duration > 0 {
+				durations = append(durations, sample.Duration)
+			}
+		}
+	}
+	if len(durations) == 0 {
+		return
+	}
+	sort.Slice(durations, func(i, j int) bool { return durations[i] < durations[j] })
+	sample := durations[len(durations)/2]
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for i := range p.snapshot.Active {
+		m := &p.snapshot.Active[i]
+		if m.ID != id {
+			continue
+		}
+		if p.history == nil {
+			p.history = make(map[string][]time.Duration)
+		}
+		h := append(p.history[id], sample)
+		if len(h) > 5 {
+			h = h[len(h)-5:]
+		}
+		p.history[id] = h
+		sorted := append([]time.Duration(nil), h...)
+		sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
+		m.Median = sorted[len(sorted)/2]
+		m.ProbeSuccesses, m.ProbeAttempts = probeCounts(d)
+		return
+	}
+}
+
+func (p *Pool) DynamicRanking() bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.profile.DynamicRanking
+}
+
+// RecoveryStarted marks the start of a bounded recovery cycle.
+func (p *Pool) RecoveryStarted() { p.mu.Lock(); p.recoveryStarted = time.Now(); p.mu.Unlock() }
+
+// RecoveryCompleted marks progress even when a cycle cannot find a healthy provider.
+func (p *Pool) RecoveryCompleted() { p.mu.Lock(); p.recoveryCompleted = time.Now(); p.mu.Unlock() }
+
+// RecoveryLive reports whether a recovery cycle has made timely progress.
+func (p *Pool) RecoveryLive(limit time.Duration) bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.recoveryStarted.IsZero() {
+		return true
+	}
+	last := p.recoveryStarted
+	if p.recoveryCompleted.After(last) {
+		last = p.recoveryCompleted
+	}
+	return limit > 0 && time.Since(last) <= limit
 }
 
 // Round shares measurements among distinct pools in one survey wave.

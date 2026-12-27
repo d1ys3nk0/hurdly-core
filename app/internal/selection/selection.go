@@ -152,6 +152,14 @@ func (s *Selector) selectID(snapshot pool.Snapshot) (string, error) {
 				best = m
 			}
 		}
+		if s.pool.DynamicRanking() {
+			for _, current := range snapshot.Active {
+				if current.ID == s.current && current.Median > 0 && best.Median >= current.Median-current.Median/10 {
+					return current.ID, nil
+				}
+			}
+			s.current = best.ID
+		}
 		return best.ID, nil
 	case "round-robin":
 		sort.Strings(ids)

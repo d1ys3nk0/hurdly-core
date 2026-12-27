@@ -36,6 +36,7 @@ type PortableRuntime struct {
 	once             sync.Once
 	closeErr         error
 	sourceFailures   int
+	sourceExclusions int
 	cancel           context.CancelFunc
 	surveys          sync.WaitGroup
 	recoveries       sync.WaitGroup
@@ -51,6 +52,23 @@ type PortableRuntime struct {
 	generationMu     sync.Mutex
 	generationCancel context.CancelFunc
 	retirements      sync.WaitGroup
+}
+
+// RecoveryLive reports whether each running pool recovery loop has advanced.
+func (r *PortableRuntime) RecoveryLive() bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for _, p := range r.pools {
+		if p.cfg.SurveyTimeout <= 0 {
+			continue
+		}
+		// One cycle may perform candidate and reference surveys plus replacement and readmission.
+		limit := r.recoveryInterval*2 + p.cfg.SurveyTimeout*5
+		if !p.pool.RecoveryLive(limit) {
+			return false
+		}
+	}
+	return true
 }
 
 // StartPortableRuntime starts listeners before loading source data.
