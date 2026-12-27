@@ -296,7 +296,13 @@ func (p *Pool) survey(ctx context.Context, c Config, candidates []Candidate, eva
 	p.udpEpoch++
 	old := append(append([]Member(nil), p.snapshot.Active...), p.snapshot.Reserve...)
 	retained := map[string]Member{}
-	if reflect.DeepEqual(p.profile, c.Profile) {
+	sameProfile := reflect.DeepEqual(p.profile, c.Profile)
+	if !sameProfile {
+		// Invalidate prior eligibility before starting any new probe.
+		p.snapshot = Snapshot{Generation: p.snapshot.Generation + 1, State: Waiting}
+		p.history = nil
+	}
+	if sameProfile {
 		for _, m := range old {
 			for _, n := range candidates {
 				if m.ID == n.Source.ID && p.routes[m.ID] == n.Route {
