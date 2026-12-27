@@ -167,6 +167,12 @@ func (p *Pool) DynamicRanking() bool {
 	return p.profile.DynamicRanking
 }
 
+func (p *Pool) DynamicRankingSwitchThresholdPercent() int {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.profile.DynamicRankingSwitchThresholdPercent
+}
+
 // RecoveryStarted marks the start of a bounded recovery cycle.
 func (p *Pool) RecoveryStarted() { p.mu.Lock(); p.recoveryStarted = time.Now(); p.mu.Unlock() }
 

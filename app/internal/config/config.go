@@ -25,14 +25,15 @@ type Source struct {
 	SkipInvalid bool   `json:"skip_invalid,omitempty"`
 }
 type HealthProfile struct {
-	Name            string          `json:"name"`
-	Rounds          int             `json:"rounds"`
-	Successes       int             `json:"successes"`
-	Targets         []HealthTarget  `json:"targets,omitempty"`
-	AnyRequired     bool            `json:"any_required,omitempty"`
-	DirectReference bool            `json:"direct_reference,omitempty"`
-	DynamicRanking  bool            `json:"dynamic_ranking,omitempty"`
-	UDP             *HealthUDPProbe `json:"udp,omitempty"`
+	Name                                 string          `json:"name"`
+	Rounds                               int             `json:"rounds"`
+	Successes                            int             `json:"successes"`
+	Targets                              []HealthTarget  `json:"targets,omitempty"`
+	AnyRequired                          bool            `json:"any_required,omitempty"`
+	DirectReference                      bool            `json:"direct_reference,omitempty"`
+	DynamicRanking                       bool            `json:"dynamic_ranking,omitempty"`
+	DynamicRankingSwitchThresholdPercent int             `json:"dynamic_ranking_switch_threshold_percent,omitempty"`
+	UDP                                  *HealthUDPProbe `json:"udp,omitempty"`
 }
 
 type HealthUDPProbe struct {
@@ -55,7 +56,7 @@ type HealthTarget struct {
 }
 
 func (h HealthProfile) Profile() health.Profile {
-	p := health.Profile{Name: h.Name, Rounds: h.Rounds, Successes: h.Successes, AnyRequired: h.AnyRequired, DirectReference: h.DirectReference, DynamicRanking: h.DynamicRanking}
+	p := health.Profile{Name: h.Name, Rounds: h.Rounds, Successes: h.Successes, AnyRequired: h.AnyRequired, DirectReference: h.DirectReference, DynamicRanking: h.DynamicRanking, DynamicRankingSwitchThresholdPercent: h.DynamicRankingSwitchThresholdPercent}
 	if h.UDP != nil {
 		timeout := h.UDP.TimeoutMS
 		if timeout == 0 {
@@ -275,6 +276,9 @@ func (c *Config) validate() error {
 	for i, h := range c.HealthProfiles {
 		if h.Name == "" || profiles[h.Name] || h.Rounds < 1 || h.Rounds > 100 || len(h.Targets) > 100 || h.Successes < 1 || h.Successes > h.Rounds {
 			return fmt.Errorf("health_profiles[%d]: invalid name or success threshold", i)
+		}
+		if h.DynamicRankingSwitchThresholdPercent < 0 || h.DynamicRankingSwitchThresholdPercent >= 100 {
+			return fmt.Errorf("health_profiles[%d]: invalid dynamic ranking switch threshold", i)
 		}
 		for _, target := range h.Targets {
 			if target.TimeoutMS < 0 || target.TimeoutMS > 600000 {

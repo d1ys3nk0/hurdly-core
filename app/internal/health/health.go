@@ -57,13 +57,14 @@ type UDPProbe struct {
 	Timeout                    time.Duration
 }
 type Profile struct {
-	Name              string
-	Rounds, Successes int
-	Targets           []Target
-	AnyRequired       bool
-	DirectReference   bool
-	DynamicRanking    bool
-	UDP               *UDPProbe
+	Name                                 string
+	Rounds, Successes                    int
+	Targets                              []Target
+	AnyRequired                          bool
+	DirectReference                      bool
+	DynamicRanking                       bool
+	DynamicRankingSwitchThresholdPercent int
+	UDP                                  *UDPProbe
 }
 type Measurement struct {
 	OK       bool

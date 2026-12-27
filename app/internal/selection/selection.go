@@ -157,8 +157,19 @@ func (s *Selector) selectID(snapshot pool.Snapshot) (string, error) {
 		}
 		if s.pool.DynamicRanking() {
 			for _, current := range snapshot.Active {
-				if current.ID == s.current && current.Median > 0 && best.Median >= current.Median-current.Median/10 {
-					return current.ID, nil
+				if current.ID == s.current && current.Median > 0 {
+					percent := s.pool.DynamicRankingSwitchThresholdPercent()
+					if percent == 0 {
+						if best.Median >= current.Median-current.Median/10 {
+							return current.ID, nil
+						}
+					} else {
+						threshold := current.Median/100*time.Duration(percent) + current.Median%100*time.Duration(percent)/100
+						remainder := current.Median % 100 * time.Duration(percent) % 100
+						if best.Median > threshold || (best.Median == threshold && remainder == 0) {
+							return current.ID, nil
+						}
+					}
 				}
 			}
 			s.current = best.ID
@@ -306,7 +317,7 @@ func (s *Selector) InheritState(old *Selector) error {
 		}
 		s.sticky.entries = sticky.entries
 	}
-	if mode == "manual" {
+	if mode == "manual" || mode == "fastest" {
 		s.current = current
 	}
 	return nil

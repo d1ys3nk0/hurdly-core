@@ -59,6 +59,57 @@ func TestQualifiedRotationAndManualPin(t *testing.T) {
 	if err = p.Survey(ctx, cfg, candidates); err != nil {
 		t.Fatal(err)
 	}
+	{
+		rankedPool := new(pool.Pool)
+		cfg.Profile.DynamicRanking = true
+		cfg.Profile.DynamicRankingSwitchThresholdPercent = 50
+		if err := rankedPool.Survey(ctx, cfg, candidates); err != nil {
+			t.Fatal(err)
+		}
+		ranked, err := selection.New("fastest", rankedPool, candidates)
+		if err != nil {
+			t.Fatal(err)
+		}
+		incumbent, err := ranked.Select()
+		if err != nil {
+			t.Fatal(err)
+		}
+		challenger := candidates[0]
+		if challenger.ID() == incumbent.ID() {
+			challenger = candidates[1]
+		}
+		record := func(id string, ms int) {
+			d := health.Decision{Eligible: true, Results: [][]health.Measurement{{{OK: true, Duration: time.Duration(ms) * time.Millisecond}}}}
+			for i := 0; i < 5; i++ {
+				rankedPool.RecordCandidateProbe(id, d)
+			}
+		}
+		record(incumbent.ID(), 600)
+		for _, ms := range []int{301, 300} {
+			record(challenger.ID(), ms)
+			got, err := ranked.Select()
+			if err != nil || got.ID() != incumbent.ID() {
+				t.Fatalf("%dms should retain incumbent: %v", ms, err)
+			}
+		}
+		refreshed, err := selection.New("fastest", rankedPool, candidates)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := refreshed.InheritState(ranked); err != nil {
+			t.Fatal(err)
+		}
+		got, err := refreshed.Select()
+		if err != nil || got.ID() != incumbent.ID() {
+			t.Fatal("refresh lost incumbent")
+		}
+		record(challenger.ID(), 299)
+		got, err = refreshed.Select()
+		if err != nil || got.ID() != challenger.ID() {
+			t.Fatal("299ms should switch")
+		}
+
+	}
 	failover, err := selection.New("failover", p, candidates)
 	if err != nil {
 		t.Fatal(err)

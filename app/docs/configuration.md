@@ -16,7 +16,7 @@ A health profile may include `targets`, each with an HTTP(S) `url`, expected bod
 
 Health profiles support at most 100 rounds and 100 targets. Measurement reuse retains at most 1024 entries per monitor; a zero freshness setting disables storage and reuse. Candidate and reference comparisons require the caller to supply equivalent, fresh independent measurements; provider-wide arbitration is handled by recovery policy.
 
-A health profile may opt into `any_required`, which counts a round as successful when any required target passes. `direct_reference` permits independent checks over the host network for recovery only. This reference never handles client traffic. `dynamic_ranking` updates the fastest strategy using recent successful transfer times. These fields default to false.
+A health profile may opt into `any_required`, which counts a round as successful when any required target passes. `direct_reference` permits independent checks over the host network for recovery only. This reference never handles client traffic. `dynamic_ranking` updates the fastest strategy using recent successful transfer times. These fields default to false. With dynamic ranking, `dynamic_ranking_switch_threshold_percent` optionally sets the strict challenger-to-incumbent duration threshold (1–99); omission or zero preserves the default ranking behavior.
 
 When `direct_reference` is enabled, three consecutive complete failures confirmed by a healthy reference trigger a fresh survey of all candidates. When providers also fail, recovery continues checking without assuming that every candidate is broken.
 

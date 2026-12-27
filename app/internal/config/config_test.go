@@ -38,20 +38,22 @@ func TestExamples(t *testing.T) {
 func TestInvalidConfiguration(t *testing.T) {
 	base := `{"sources":[{"name":"s","path":"nodes.json"}],"health_profiles":[{"name":"h","rounds":3,"successes":2}],"pools":[{"name":"p","sources":["s"],"health_profile":"h"}],"policies":[{"name":"r"}],"listeners":[{"name":"l","type":"socks5","listen":"127.0.0.1:1080","pool":"p","policy":"r"}]}`
 	cases := map[string]string{
-		"reference":       strings.Replace(base, `"health_profile":"h"`, `"health_profile":"missing"`, 1),
-		"threshold":       strings.Replace(base, `"successes":2`, `"successes":4`, 1),
-		"listener":        strings.Replace(base, `"listeners":[`, `"listeners":[{"name":"other","type":"http","listen":"127.0.0.1:1080","pool":"p","policy":"r"},`, 1),
-		"username":        strings.Replace(base, `"health_profile":"h"`, `"health_profile":"h","affinity":"username"`, 1),
-		"fallback":        strings.Replace(base, `"name":"r"`, `"name":"r","fallback":"unknown"`, 1),
-		"udp":             strings.Replace(base, `"type":"socks5"`, `"type":"http","udp":true`, 1),
-		"strategy":        strings.Replace(base, `"health_profile":"h"`, `"health_profile":"h","strategy":"unknown"`, 1),
-		"unknown":         strings.Replace(base, `"name":"r"`, `"name":"r","secret":"do-not-leak"`, 1),
-		"tun username":    strings.Replace(strings.Replace(base, `"health_profile":"h"`, `"health_profile":"h","affinity":"username"`, 1), `"type":"socks5","listen":"127.0.0.1:1080"`, `"type":"tun","authentication":true`, 1),
-		"case duplicate":  strings.Replace(base, `"name":"r"`, `"name":"r","kill_switch":true,"Kill_Switch":false`, 1),
-		"normalized port": strings.Replace(base, `"listeners":[`, `"listeners":[{"name":"other","type":"http","listen":"127.0.0.1:01080","pool":"p","policy":"r"},`, 1),
-		"wildcard":        strings.Replace(base, `"listeners":[`, `"listeners":[{"name":"other","type":"http","listen":"0.0.0.0:1080","pool":"p","policy":"r"},`, 1),
-		"duplicate tun":   strings.Replace(base, `"listeners":[`, `"listeners":[{"name":"one","type":"tun","pool":"p","policy":"r"},{"name":"two","type":"tun","pool":"p","policy":"r"},`, 1),
-		"duplicate key":   strings.Replace(base, `"name":"r"`, `"name":"r","name":"r"`, 1),
+		"reference":         strings.Replace(base, `"health_profile":"h"`, `"health_profile":"missing"`, 1),
+		"threshold":         strings.Replace(base, `"successes":2`, `"successes":4`, 1),
+		"ranking negative":  strings.Replace(base, `"successes":2`, `"successes":2,"dynamic_ranking_switch_threshold_percent":-1`, 1),
+		"ranking excessive": strings.Replace(base, `"successes":2`, `"successes":2,"dynamic_ranking_switch_threshold_percent":100`, 1),
+		"listener":          strings.Replace(base, `"listeners":[`, `"listeners":[{"name":"other","type":"http","listen":"127.0.0.1:1080","pool":"p","policy":"r"},`, 1),
+		"username":          strings.Replace(base, `"health_profile":"h"`, `"health_profile":"h","affinity":"username"`, 1),
+		"fallback":          strings.Replace(base, `"name":"r"`, `"name":"r","fallback":"unknown"`, 1),
+		"udp":               strings.Replace(base, `"type":"socks5"`, `"type":"http","udp":true`, 1),
+		"strategy":          strings.Replace(base, `"health_profile":"h"`, `"health_profile":"h","strategy":"unknown"`, 1),
+		"unknown":           strings.Replace(base, `"name":"r"`, `"name":"r","secret":"do-not-leak"`, 1),
+		"tun username":      strings.Replace(strings.Replace(base, `"health_profile":"h"`, `"health_profile":"h","affinity":"username"`, 1), `"type":"socks5","listen":"127.0.0.1:1080"`, `"type":"tun","authentication":true`, 1),
+		"case duplicate":    strings.Replace(base, `"name":"r"`, `"name":"r","kill_switch":true,"Kill_Switch":false`, 1),
+		"normalized port":   strings.Replace(base, `"listeners":[`, `"listeners":[{"name":"other","type":"http","listen":"127.0.0.1:01080","pool":"p","policy":"r"},`, 1),
+		"wildcard":          strings.Replace(base, `"listeners":[`, `"listeners":[{"name":"other","type":"http","listen":"0.0.0.0:1080","pool":"p","policy":"r"},`, 1),
+		"duplicate tun":     strings.Replace(base, `"listeners":[`, `"listeners":[{"name":"one","type":"tun","pool":"p","policy":"r"},{"name":"two","type":"tun","pool":"p","policy":"r"},`, 1),
+		"duplicate key":     strings.Replace(base, `"name":"r"`, `"name":"r","name":"r"`, 1),
 	}
 	for name, data := range cases {
 		t.Run(name, func(t *testing.T) {
