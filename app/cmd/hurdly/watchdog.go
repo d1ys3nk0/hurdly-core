@@ -7,10 +7,8 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -191,55 +189,4 @@ func readWatchdogPrivateFile(path string, limit int64) ([]byte, error) {
 		return nil, fmt.Errorf("invalid private file")
 	}
 	return data, nil
-}
-
-// watchdogMetricsListener never replaces an existing Unix path. The directory
-// must prevent other users from replacing the socket between bind and cleanup.
-func watchdogMetricsListener(address, socket string) (net.Listener, func(), error) {
-	if socket == "" {
-		host, _, err := net.SplitHostPort(address)
-		ip := net.ParseIP(host)
-		if err != nil || ip == nil || !ip.IsLoopback() {
-			return nil, nil, fmt.Errorf("invalid loopback address")
-		}
-		l, err := net.Listen("tcp", address)
-		if err != nil {
-			return nil, nil, err
-		}
-		return l, func() { _ = l.Close() }, nil
-	}
-	dir, err := os.Stat(filepath.Dir(socket))
-	if err != nil || !dir.IsDir() || dir.Mode().Perm()&0022 != 0 {
-		return nil, nil, fmt.Errorf("unsafe socket directory")
-	}
-	if _, err := os.Lstat(socket); !os.IsNotExist(err) {
-		return nil, nil, fmt.Errorf("socket path already exists")
-	}
-	l, err := net.Listen("unix", socket)
-	if err != nil {
-		return nil, nil, err
-	}
-	unix, ok := l.(*net.UnixListener)
-	if !ok {
-		_ = l.Close()
-		return nil, nil, fmt.Errorf("unexpected listener")
-	}
-	unix.SetUnlinkOnClose(false)
-	info, err := os.Lstat(socket)
-	if err != nil || info.Mode()&os.ModeSocket == 0 {
-		_ = l.Close()
-		return nil, nil, fmt.Errorf("invalid socket")
-	}
-	if err = os.Chmod(socket, 0600); err != nil {
-		_ = l.Close()
-		_ = os.Remove(socket)
-		return nil, nil, err
-	}
-	return l, func() {
-		_ = l.Close()
-		current, err := os.Lstat(socket)
-		if err == nil && os.SameFile(info, current) {
-			_ = os.Remove(socket)
-		}
-	}, nil
 }
