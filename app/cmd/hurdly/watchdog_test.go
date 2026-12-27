@@ -371,3 +371,30 @@ func TestWatchdogMetricsUnixSocket(t *testing.T) {
 		t.Fatalf("socket not removed: %v", err)
 	}
 }
+
+func TestWatchdogMetricsDoesNotReplaceExistingUnixListener(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix sockets unavailable")
+	}
+	dir, err := os.MkdirTemp("/tmp", "wd-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	path := filepath.Join(dir, "existing.sock")
+	original, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer original.Close()
+	listener, _, err := watchdogMetricsListener("", path)
+	if err == nil {
+		listener.Close()
+		t.Fatal("replaced existing listener")
+	}
+	connection, err := net.DialTimeout("unix", path, time.Second)
+	if err != nil {
+		t.Fatalf("existing listener unavailable: %v", err)
+	}
+	connection.Close()
+}
