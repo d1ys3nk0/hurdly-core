@@ -26,8 +26,8 @@ import (
 	"golang.org/x/net/proxy"
 )
 
-// Run only in the network-none container documented in kill-switch-verification.md.
-func TestKillSwitchCapture(t *testing.T) {
+// Run only in the network-none container documented in fallback-verification.md.
+func TestFallbackCapture(t *testing.T) {
 	if os.Getenv("HURDLY_CAPTURE_ISOLATED") != "1" {
 		t.Skip("isolated capture container only")
 	}

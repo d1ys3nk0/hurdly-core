@@ -1,17 +1,17 @@
-# Isolated kill-switch capture
+# Isolated fallback capture
 
-`TestKillSwitchCapture` has 16 cases and exercises the portable SOCKS listener with synthetic loopback destinations. It captures Linux loopback packets and checks destination-port payload markers for IPv4 and IPv6, TCP and UDP. The DIRECT cases must produce captured packets; BLOCK and PROXY with a missing pool must not. A separate IPv4 TCP case drives failed qualification, recovery, exhaustion and a second recovery through a real portable runtime and a controlled upstream. Its recovered markers must reach the upstream while no marker reaches the direct destination. It also checks valid and invalid policy dispatcher reloads, a retained manual pin whose node disappears during source refresh, restoration of that node, strict-affinity expiry, UDP policy reload, and an IPv4 TCP cold start held before qualification. The test refuses to run without its explicit opt-in, a container, and a single loopback interface. It also fails on capture queue overflow. No host firewall or route changes are required.
+`TestFallbackCapture` has 16 cases and exercises the portable SOCKS listener with synthetic loopback destinations. It captures Linux loopback packets and checks destination-port payload markers for IPv4 and IPv6, TCP and UDP. The DIRECT cases must produce captured packets; BLOCK and PROXY with a missing pool must not. A separate IPv4 TCP case drives failed qualification, recovery, exhaustion and a second recovery through a real portable runtime and a controlled upstream. Its recovered markers must reach the upstream while no marker reaches the direct destination. It also checks valid and invalid policy dispatcher reloads, a retained manual pin whose node disappears during source refresh, restoration of that node, strict-affinity expiry, UDP policy reload, and an IPv4 TCP cold start held before qualification. The test refuses to run without its explicit opt-in, a container, and a single loopback interface. It also fails on capture queue overflow. No host firewall or route changes are required.
 
 Run only against a verified local Linux Docker VM, never a remote daemon. The example uses its existing `golang:1.26` image, an ARM64 VM, and a disposable network namespace. Select the corresponding `GOARCH` for another VM architecture. The build uses the local Go module cache; prepare dependencies before disconnecting if needed.
 
 ```sh
 cd /path/to/hurdly
-GOOS=linux GOARCH=arm64 go test -C app -c -tags with_quic,with_utls -o /tmp/hurdly-kill-switch-capture.test ./internal/engine
+GOOS=linux GOARCH=arm64 go -C app test -c -tags with_quic,with_utls -o /tmp/hurdly-fallback-capture.test ./internal/engine
 docker run --rm --network none --cap-drop ALL --cap-add NET_RAW --read-only --tmpfs /tmp \
   -e HURDLY_CAPTURE_ISOLATED=1 \
-  -v /tmp/hurdly-kill-switch-capture.test:/capture.test:ro \
+  -v /tmp/hurdly-fallback-capture.test:/capture.test:ro \
   --entrypoint /capture.test golang:1.26 \
-  -test.run '^TestKillSwitchCapture$' -test.v
+  -test.run '^TestFallbackCapture$' -test.v
 ```
 
 Remove the task-owned binary after the run. The test fails if IPv6 loopback is unavailable; Docker's `none` network does not guarantee it on every runtime. Do not add host networking to work around that failure.

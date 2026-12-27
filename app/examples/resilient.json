@@ -14,7 +14,7 @@
     "strategy": "fastest", "active_limit": 5, "probe_parallelism": 4,
     "survey_timeout_seconds": 120
   }],
-  "policies": [{"name": "proxy", "kill_switch": true}],
+  "policies": [{"name": "proxy", "fallback": "block"}],
   "listeners": [
     {"name": "http", "type": "http", "listen": "127.0.0.1:8080", "pool": "gateway", "policy": "proxy", "allowed_sources": ["127.0.0.0/8"]},
     {"name": "socks", "type": "socks5", "listen": "127.0.0.1:1080", "pool": "gateway", "policy": "proxy", "allowed_sources": ["127.0.0.0/8"]}
