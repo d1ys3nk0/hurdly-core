@@ -398,3 +398,17 @@ func TestWatchdogMetricsDoesNotReplaceExistingUnixListener(t *testing.T) {
 	}
 	connection.Close()
 }
+
+func TestWatchdogRejectsMalformedProviders(t *testing.T) {
+	for _, data := range []string{`[{"target":"http://example.invalid","expected_status":200,"expected_bytes":1}]`, `[{"name":"a","target":"http://example.invalid","expected_status":200}]`, `[{"name":"a","target":"http://example.invalid","expected_status":200,"expected_bytes":1,"unknown":true}]`, `[{"name":"a","target":"http://example.invalid","expected_status":200,"expected_bytes":1}] {}`} {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "providers")
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		var out, stderr bytes.Buffer
+		if code := runWatchdog(context.Background(), []string{"-proxy", "http://127.0.0.1:1", "-providers-file", path, "-status-file", filepath.Join(dir, "status"), "-once"}, &out, &stderr); code != 2 {
+			t.Fatalf("input %s: code %d, stderr %s", data, code, stderr.String())
+		}
+	}
+}

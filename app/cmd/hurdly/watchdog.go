@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"flag"
@@ -71,7 +72,13 @@ func runWatchdog(ctx context.Context, args []string, stdout, stderr io.Writer) i
 	providers := []watchdog.Provider{{Name: "default", Target: cfg.Target, ExpectedStatus: cfg.ExpectedStatus, ExpectedBytes: cfg.ExpectedBytes}}
 	if providersFile != "" {
 		data, err := readWatchdogPrivateFile(providersFile, 65536)
-		if err != nil || json.Unmarshal(data, &providers) != nil || len(providers) == 0 || len(providers) > 16 {
+		providers = nil
+		decoder := json.NewDecoder(bytes.NewReader(data))
+		decoder.DisallowUnknownFields()
+		decodeErr := decoder.Decode(&providers)
+		var trailing any
+		trailingErr := decoder.Decode(&trailing)
+		if err != nil || decodeErr != nil || trailingErr != io.EOF || len(providers) == 0 || len(providers) > 16 {
 			fmt.Fprintln(stderr, "invalid providers file")
 			return 2
 		}
@@ -81,7 +88,7 @@ func runWatchdog(ctx context.Context, args []string, stdout, stderr io.Writer) i
 	for i, provider := range providers {
 		var err error
 		configs[i], err = provider.Config(cfg)
-		if err != nil || names[provider.Name] {
+		if err != nil || names[provider.Name] || (providersFile != "" && provider.ExpectedBytes <= 0) {
 			fmt.Fprintln(stderr, "invalid providers file")
 			return 2
 		}
