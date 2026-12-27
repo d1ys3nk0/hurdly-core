@@ -19,3 +19,5 @@ Optionally set `HURDLY_EVENTS_TOKEN_FILE` on the running process to a separate p
 Set `HURDLY_METRICS_TOKEN_FILE` alongside the control token file to enable `GET /v1/prometheus` on the same loopback listener. Use a distinct private token file with the same permissions as the control token. Configure the collector to send only the metrics bearer token. This token cannot read control responses, subscribe to events or change routing.
 
 The gauges `hurdly_pool_active` and `hurdly_pool_reserve` use the zero-based configuration order as the `pool` label. For example, `hurdly_pool_active{pool="0"} < 3` detects low capacity in the first pool. The counts measure admitted members. Check [watchdog transfers](monitoring.md) for actual reachability. The unlabeled gauges `hurdly_source_failures` and `hurdly_source_exclusions` distinguish unavailable sources from skipped entries.
+
+For a private cross-namespace scrape, `HURDLY_METRICS_SOCKET` enables a separate metrics-only Unix socket with the same metrics token. See [monitoring](monitoring.md) for socket ownership, cleanup and freshness semantics.

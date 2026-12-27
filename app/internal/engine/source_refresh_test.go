@@ -187,6 +187,14 @@ func TestRefreshSourcesReplacesOnlyQualifiedMembership(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+	var initial time.Time
+	for initial.IsZero() {
+		initial = rt.SourceLastSuccess()
+		if time.Now().After(deadline) {
+			t.Fatal("initial source success not recorded")
+		}
+		time.Sleep(time.Millisecond)
+	}
 	nodes, err := source.Import(context.Background(), []source.Input{{Name: "s", Data: []byte(second.URL)}}, source.Options{})
 	if err != nil {
 		t.Fatal(err)
@@ -200,6 +208,9 @@ func TestRefreshSourcesReplacesOnlyQualifiedMembership(t *testing.T) {
 	}
 	if err := rt.RefreshSources(context.Background()); err == nil {
 		t.Fatal("invalid source accepted")
+	}
+	if !rt.SourceLastSuccess().Equal(initial) {
+		t.Fatal("failed refresh changed source success time")
 	}
 	afterFailure, _ := rt.Snapshot("p")
 	if len(afterFailure.Active) != 1 || afterFailure.Active[0].ID != previous.Active[0].ID {
@@ -220,6 +231,9 @@ func TestRefreshSourcesReplacesOnlyQualifiedMembership(t *testing.T) {
 	}
 	if err := rt.RefreshSources(context.Background()); err != nil {
 		t.Fatal(err)
+	}
+	if !rt.SourceLastSuccess().After(initial) {
+		t.Fatal("successful refresh did not advance timestamp")
 	}
 	snap, _ := rt.Snapshot("p")
 	if len(snap.Active) != 1 || snap.Active[0].ID != nodes[0].ID {

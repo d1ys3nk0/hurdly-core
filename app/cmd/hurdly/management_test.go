@@ -49,6 +49,13 @@ func TestManagedRuntimeReloadAndControls(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("HURDLY_METRICS_TOKEN_FILE", metricsFile)
+	socketDir, err := os.MkdirTemp("/tmp", "hurdly-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(socketDir)
+	metricsSocket := filepath.Join(socketDir, "metrics.sock")
+	t.Setenv("HURDLY_METRICS_SOCKET", metricsSocket)
 	t.Setenv("HURDLY_CONTROL_TOKEN_FILE", tokenFile)
 	t.Setenv("HURDLY_CONTROL_ADDRESS", control)
 	t.Setenv("HURDLY_OVERRIDES_FILE", filepath.Join(dir, "overrides.json"))
@@ -81,6 +88,28 @@ func TestManagedRuntimeReloadAndControls(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer runtime.Close()
+	socketClient := &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", metricsSocket)
+	}}}
+	for _, tc := range []struct {
+		path, credential string
+		status           int
+	}{
+		{"/v1/prometheus", metricsToken, 200},
+		{"/v1/prometheus", token, 401},
+		{"/v1/status", metricsToken, 404},
+	} {
+		req, _ := http.NewRequest("GET", "http://socket"+tc.path, nil)
+		req.Header.Set("Authorization", "Bearer "+tc.credential)
+		response, err := socketClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		response.Body.Close()
+		if response.StatusCode != tc.status {
+			t.Fatalf("socket %s: %d", tc.path, response.StatusCode)
+		}
+	}
 	if _, err := os.Stat(startMarker); err != nil {
 		t.Fatal("start hook did not run", err)
 	}
@@ -121,7 +150,7 @@ func TestManagedRuntimeReloadAndControls(t *testing.T) {
 			t.Fatal(err)
 		}
 		if endpoint == "/v1/prometheus" {
-			if resp.StatusCode != 200 || !strings.Contains(string(data), `hurdly_pool_active{pool="0"} 0`) || !strings.Contains(string(data), "hurdly_source_exclusions 0") || strings.Contains(string(data), "missing") {
+			if resp.StatusCode != 200 || !strings.Contains(string(data), `hurdly_pool_active{pool="0"} 0`) || !strings.Contains(string(data), "hurdly_source_exclusions 0") || !strings.Contains(string(data), "hurdly_source_last_success_timestamp_seconds 0") || !strings.Contains(string(data), "hurdly_recovery_live ") || strings.Contains(string(data), "missing") {
 				t.Fatalf("scrape: %d %s", resp.StatusCode, data)
 			}
 		} else if resp.StatusCode != 401 {
@@ -200,6 +229,9 @@ func TestManagedRuntimeReloadAndControls(t *testing.T) {
 		t.Fatal(code, b)
 	}
 	stop()
+	if _, err := os.Lstat(metricsSocket); !os.IsNotExist(err) {
+		t.Fatal("metrics socket not removed")
+	}
 	runtime.Close()
 	cfg, err = config.Load(path)
 	if err != nil {

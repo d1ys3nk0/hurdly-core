@@ -347,6 +347,17 @@ func (m *managedRuntime) withScrape(next http.Handler, token string) http.Handle
 		pools := m.cfg.Pools
 		m.mu.Unlock()
 		var body, reserve strings.Builder
+		lastSuccess := m.runtime.SourceLastSuccess()
+		var lastUnix int64
+		if !lastSuccess.IsZero() {
+			lastUnix = lastSuccess.Unix()
+		}
+		fmt.Fprintf(&body, "# TYPE hurdly_source_last_success_timestamp_seconds gauge\nhurdly_source_last_success_timestamp_seconds %d\n", lastUnix)
+		live := 0
+		if m.RecoveryLive() {
+			live = 1
+		}
+		fmt.Fprintf(&body, "# TYPE hurdly_recovery_live gauge\nhurdly_recovery_live %d\n", live)
 		fmt.Fprintf(&body, "# TYPE hurdly_source_failures gauge\nhurdly_source_failures %d\n", m.runtime.SourceFailures())
 		fmt.Fprintf(&body, "# TYPE hurdly_source_exclusions gauge\nhurdly_source_exclusions %d\n", m.runtime.SourceExclusions())
 		fmt.Fprintln(&body, "# TYPE hurdly_pool_active gauge")
@@ -438,8 +449,28 @@ func startManagedWithEnforcement(ctx context.Context, path string, c *config.Con
 	if metricsToken != "" {
 		handler = m.withScrape(handler, metricsToken)
 	}
+	var scrapeListenerCleanup func()
+	var scrapeServer *http.Server
+	if socketPath := os.Getenv("HURDLY_METRICS_SOCKET"); socketPath != "" {
+		if metricsToken == "" || !filepath.IsAbs(socketPath) {
+			_ = errors.Join(closeGate(), runtime.Close(), listener.Close())
+			return nil, nil, errors.New("metrics socket requires an absolute path and metrics token")
+		}
+		scrapeListener, cleanup, err := watchdogMetricsListener("", socketPath)
+		if err != nil {
+			_ = errors.Join(closeGate(), runtime.Close(), listener.Close())
+			return nil, nil, err
+		}
+		scrapeListenerCleanup = cleanup
+		scrapeServer = &http.Server{Handler: m.withScrape(http.NotFoundHandler(), metricsToken), ReadHeaderTimeout: 5 * time.Second}
+		go scrapeServer.Serve(scrapeListener)
+	}
 	if startHook != "" {
 		if err := (management.Hook{Executable: startHook, Timeout: 5 * time.Second}).Run(ctx); err != nil {
+			if scrapeListenerCleanup != nil {
+				scrapeServer.Close()
+				scrapeListenerCleanup()
+			}
 			err = errors.Join(err, closeGate(), runtime.Close())
 			listener.Close()
 			return nil, nil, err
@@ -470,6 +501,10 @@ func startManagedWithEnforcement(ctx context.Context, path string, c *config.Con
 	return runtime, func() {
 		cancelWatch()
 		server.Close()
+		if scrapeListenerCleanup != nil {
+			scrapeServer.Close()
+			scrapeListenerCleanup()
+		}
 		<-watchDone
 		if err := closeGate(); err != nil {
 			fmt.Fprintln(os.Stderr, "warning: enforcement epoch revocation failed")

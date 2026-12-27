@@ -27,32 +27,33 @@ type runtimePool struct {
 
 // PortableRuntime retains bound candidate engines for the lifetime of client flows.
 type PortableRuntime struct {
-	mu               sync.RWMutex
-	runtimeCtx       context.Context
-	closing          bool
-	controls         sync.WaitGroup
-	instance         *box.Box
-	batch            *candidateroute.Batch
-	pools            map[string]*runtimePool
-	once             sync.Once
-	closeErr         error
-	sourceFailures   int
-	sourceExclusions int
-	cancel           context.CancelFunc
-	surveys          sync.WaitGroup
-	recoveries       sync.WaitGroup
-	recoveryInterval time.Duration
-	drainTimeout     time.Duration
-	registry         *selectorRegistry
-	blocked          *blockedCounters
-	fallbackFlows    *fallbackRegistry
-	flows            *flowCounters
-	config           *config.Config
-	statePath        string
-	sourceOptions    source.Options
-	generationMu     sync.Mutex
-	generationCancel context.CancelFunc
-	retirements      sync.WaitGroup
+	mu                sync.RWMutex
+	runtimeCtx        context.Context
+	closing           bool
+	controls          sync.WaitGroup
+	instance          *box.Box
+	batch             *candidateroute.Batch
+	pools             map[string]*runtimePool
+	once              sync.Once
+	closeErr          error
+	sourceFailures    int
+	sourceExclusions  int
+	sourceLastSuccess time.Time
+	cancel            context.CancelFunc
+	surveys           sync.WaitGroup
+	recoveries        sync.WaitGroup
+	recoveryInterval  time.Duration
+	drainTimeout      time.Duration
+	registry          *selectorRegistry
+	blocked           *blockedCounters
+	fallbackFlows     *fallbackRegistry
+	flows             *flowCounters
+	config            *config.Config
+	statePath         string
+	sourceOptions     source.Options
+	generationMu      sync.Mutex
+	generationCancel  context.CancelFunc
+	retirements       sync.WaitGroup
 }
 
 // RecoveryLive reports whether each running pool recovery loop has advanced.
@@ -304,6 +305,13 @@ func buildCandidateGeneration(ctx context.Context, c *config.Config, nodes []sou
 	}
 	success = true
 	return batch, prepared, selectors, nil
+}
+
+// SourceLastSuccess is the most recent successfully published source refresh in this process.
+func (r *PortableRuntime) SourceLastSuccess() time.Time {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.sourceLastSuccess
 }
 
 // SourceFailures counts inputs unavailable at startup without exposing source values.

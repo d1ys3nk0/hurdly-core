@@ -52,6 +52,11 @@ func (r *PortableRuntime) prepareWithSourceState(ctx context.Context, c *config.
 		}
 		return nil
 	})
+	if err == nil {
+		r.mu.Lock()
+		r.sourceLastSuccess = time.Now()
+		r.mu.Unlock()
+	}
 	if err != nil {
 		if !attempted {
 			r.mu.Lock()
@@ -255,6 +260,10 @@ func (r *PortableRuntime) RefreshSources(ctx context.Context) error {
 	}
 	r.registry.values, r.registry.generation = selectors, next
 	r.pools, r.batch, r.generationCancel = prepared, batch, generationCancel
+	if publicationErr == nil {
+		r.sourceLastSuccess = time.Now()
+		r.sourceFailures = 0
+	}
 	r.registry.mu.Unlock()
 	r.mu.Unlock()
 	published = true
