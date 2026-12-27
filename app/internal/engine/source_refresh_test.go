@@ -129,6 +129,9 @@ func TestRuntimeRequalifiesRestoredSnapshot(t *testing.T) {
 		if rt.SourceFailures() != 1 {
 			t.Fatal("source failure not reported")
 		}
+		if !rt.SourceLastSuccess().IsZero() {
+			t.Fatal("cached inventory reported as fresh")
+		}
 		if err := rt.Close(); err != nil {
 			t.Fatal(err)
 		}
