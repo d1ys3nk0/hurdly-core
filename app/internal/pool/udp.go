@@ -263,7 +263,7 @@ func (p *Pool) applyUDPResults(probe *health.UDPProbe, results []udpResult, now 
 
 func udpNextStatus(probe *health.UDPProbe, previous UDPStatus, result udpResult, corroborated map[string]bool, now time.Time) UDPStatus {
 	method := probe.QualificationMethod()
-	status := UDPStatus{ID: result.id, Method: method, State: "excluded", Reason: "threshold", LastSuccess: previous.LastSuccess, Failures: previous.Failures + 1}
+	status := UDPStatus{ID: result.id, Method: method, State: "excluded", Reason: "threshold", LastSuccess: previous.LastSuccess, Latency: previous.Latency, Failures: previous.Failures + 1}
 	if result.unsupported {
 		status.Reason = "unsupported"
 		return status
@@ -304,7 +304,7 @@ func udpNextStatus(probe *health.UDPProbe, previous UDPStatus, result udpResult,
 	status.Reason = "inconclusive"
 	if previous.State == "qualified" || previous.State == "degraded" {
 		status.State, status.Expires = "degraded", previous.Expires
-		status.Latency, status.Successes, status.Attempts = previous.Latency, previous.Successes, previous.Attempts
+		status.Successes, status.Attempts = previous.Successes, previous.Attempts
 		return status.at(now)
 	}
 	if previous.Reason == "expired" {

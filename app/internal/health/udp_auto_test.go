@@ -35,6 +35,25 @@ func TestAutoSTUNQualificationMatchesTransaction(t *testing.T) {
 	if err != nil || !d.UDPAvailable || len(d.UDPResults) != 3 {
 		t.Fatalf("decision=%+v err=%v", d, err)
 	}
+
+	t.Run("switch from unreachable provider", func(t *testing.T) {
+		offline, err := net.ListenPacket("udp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer offline.Close()
+		p.UDP.Providers = append([]UDPProvider{{ID: "offline", Method: "stun", Address: offline.LocalAddr().String()}}, p.UDP.Providers...)
+		p.UDP.Timeout = 50 * time.Millisecond
+		d, err := new(Monitor).EvaluateUDP(context.Background(), NewDirectReference(), p)
+		if err != nil || !d.UDPAvailable || len(d.UDPResults) != 4 || d.UDPResults[0].Provider != "offline" || d.UDPResults[0].OK {
+			t.Fatalf("failed to switch providers: decision=%+v err=%v", d, err)
+		}
+		for _, m := range d.UDPResults[1:] {
+			if m.Provider != "local" || !m.OK {
+				t.Fatalf("unexpected probe after switching providers: %+v", m)
+			}
+		}
+	})
 }
 
 func TestSTUNRejectsMismatchedAndMalformedResponses(t *testing.T) {

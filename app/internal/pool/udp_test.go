@@ -48,7 +48,7 @@ func TestUDPAdmissionExpiresDespiteAuxiliaryDNSReplies(t *testing.T) {
 	peer := qualified
 	peer.id = "b"
 	p.applyUDPResults(probe, []udpResult{failed, peer}, at.Add(5*time.Minute))
-	if a := p.udpStatuses["a"]; a.Reason != "candidate_failed" || a.State != "excluded" {
+	if a := p.udpStatuses["a"]; a.Reason != "candidate_failed" || a.State != "excluded" || a.Latency != time.Millisecond {
 		t.Fatalf("corroborated failure retained: %+v", a)
 	}
 }
