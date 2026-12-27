@@ -23,7 +23,7 @@ func (r *PortableRuntime) prepareWithSourceState(ctx context.Context, c *config.
 		r.mu.Unlock()
 		return
 	}
-	manager, err := sourcestate.Open(path, inputs, opts)
+	manager, err := sourcestate.Open(path, inputs, r.observeSourceExclusions(opts))
 	if err != nil {
 		r.mu.Lock()
 		r.sourceFailures = len(c.Sources)
@@ -175,7 +175,7 @@ func (r *PortableRuntime) RefreshSources(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	manager, err := sourcestate.Open(r.statePath, inputs, r.sourceOptions)
+	manager, err := sourcestate.Open(r.statePath, inputs, r.observeSourceExclusions(r.sourceOptions))
 	if err != nil {
 		return err
 	}

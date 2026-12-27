@@ -222,24 +222,41 @@ func parseInput(data []byte, tolerant bool) ([]node, Report, error) {
 	}
 	if strings.HasPrefix(s, "{") {
 		d := json.NewDecoder(strings.NewReader(s))
-		if uniqueJSON(d, 0) != nil {
+		if tok, err := d.Token(); err != nil || tok != json.Delim('{') {
 			return nil, report, invalid
 		}
-		if _, e := d.Token(); e != io.EOF {
+		var outbounds []json.RawMessage
+		seen := false
+		for d.More() {
+			key, err := d.Token()
+			name, ok := key.(string)
+			if err != nil || !ok || !strings.EqualFold(name, "outbounds") || seen {
+				return nil, report, invalid
+			}
+			seen = true
+			if d.Decode(&outbounds) != nil {
+				return nil, report, invalid
+			}
+		}
+		if tok, err := d.Token(); err != nil || tok != json.Delim('}') {
 			return nil, report, invalid
 		}
-		var envelope struct {
-			Outbounds []json.RawMessage `json:"outbounds"`
-		}
-		d = json.NewDecoder(strings.NewReader(s))
-		d.DisallowUnknownFields()
-		if err := d.Decode(&envelope); err != nil {
+		if _, err := d.Token(); err != io.EOF {
 			return nil, report, invalid
 		}
-		if len(envelope.Outbounds) == 0 || len(envelope.Outbounds) > 4096 {
+		if len(outbounds) == 0 || len(outbounds) > 4096 {
 			return nil, report, invalid
 		}
-		for _, raw := range envelope.Outbounds {
+		for _, raw := range outbounds {
+			check := json.NewDecoder(bytes.NewReader(raw))
+			if uniqueJSON(check, 0) != nil {
+				record(invalid)
+				continue
+			}
+			if _, err := check.Token(); err != io.EOF {
+				record(invalid)
+				continue
+			}
 			var n jsonNode
 			decoder := json.NewDecoder(bytes.NewReader(raw))
 			decoder.DisallowUnknownFields()

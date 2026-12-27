@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/d1ys3nk0/hurdly-core/app/internal/config"
 	"github.com/d1ys3nk0/hurdly-core/app/internal/health"
 	"github.com/d1ys3nk0/hurdly-core/app/internal/source"
 	"github.com/sagernet/sing-box/adapter"
@@ -387,5 +388,20 @@ func TestTolerantRefreshPreservesLastWorkingInventory(t *testing.T) {
 	}
 	if !m.PinPresent(id, "one") {
 		t.Fatal("last usable inventory lost")
+	}
+}
+
+func TestInputsPreserveTolerantSourceSetting(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "subscription")
+	if err := os.WriteFile(path, []byte("socks://example.invalid:1080\nunknown://example.invalid:1234"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	inputs, err := InputsFromConfig([]config.Source{{Name: "test", Path: path, SkipInvalid: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := source.Import(context.Background(), inputs, source.Options{})
+	if err != nil || len(got) != 1 {
+		t.Fatalf("got %d candidates, error %v", len(got), err)
 	}
 }

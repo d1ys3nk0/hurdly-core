@@ -127,8 +127,9 @@ func (r *PortableRuntime) prepare(ctx context.Context, c *config.Config, registr
 		return
 	}
 	type result struct {
-		nodes []source.Candidate
-		err   error
+		nodes  []source.Candidate
+		report source.Report
+		err    error
 	}
 	results := make([]result, len(c.Sources))
 	sem := make(chan struct{}, 4)
@@ -146,12 +147,25 @@ func (r *PortableRuntime) prepare(ctx context.Context, c *config.Config, registr
 			}
 			inputs, err := sourcestate.InputsFromConfig([]config.Source{configured})
 			if err == nil {
-				results[i].nodes, err = source.Import(ctx, inputs, source.Options{})
+				opts := sourceOpts
+				opts.Report = func(report source.Report) { results[i].report = report }
+				results[i].nodes, err = source.Import(ctx, inputs, opts)
 			}
 			results[i].err = err
 		}(i, configured)
 	}
 	imports.Wait()
+	var report source.Report
+	for _, result := range results {
+		report.Malformed += result.report.Malformed
+		report.Unsupported += result.report.Unsupported
+	}
+	r.mu.Lock()
+	r.sourceExclusions = report.Malformed + report.Unsupported
+	r.mu.Unlock()
+	if sourceOpts.Report != nil {
+		sourceOpts.Report(report)
+	}
 	if ctx.Err() != nil {
 		return
 	}

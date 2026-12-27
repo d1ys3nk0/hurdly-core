@@ -192,3 +192,12 @@ func TestTolerantImportRejectsAmbiguousJSONAndAllInvalidSources(t *testing.T) {
 		}
 	}
 }
+
+func TestTolerantImportSkipsDuplicateKeysOnlyInAffectedOutbound(t *testing.T) {
+	data := `{"outbounds":[{"type":"socks","server":"good.invalid","server_port":1080},{"type":"socks","type":"http","server":"bad.invalid","server_port":1080}]}`
+	var report source.Report
+	got, err := source.Import(context.Background(), []source.Input{{Name: "test", Data: []byte(data), SkipInvalid: true}}, source.Options{Report: func(r source.Report) { report = r }})
+	if err != nil || len(got) != 1 || report.Malformed != 1 {
+		t.Fatalf("got %d candidates, report %+v, error %v", len(got), report, err)
+	}
+}
