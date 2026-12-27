@@ -57,7 +57,7 @@ func (m *managedRuntime) Snapshot(context.Context) (management.Snapshot, error) 
 		if fallback == "" {
 			fallback = "block"
 		}
-		s.Policies = append(s.Policies, management.Policy{Name: p.Name, DefaultAction: action, KillSwitch: p.KillSwitchEnabled(), Fallback: fallback})
+		s.Policies = append(s.Policies, management.Policy{Name: p.Name, DefaultAction: action, Fallback: fallback})
 	}
 	for _, l := range m.cfg.Listeners {
 		for _, policy := range m.cfg.Policies {
@@ -72,7 +72,7 @@ func (m *managedRuntime) Snapshot(context.Context) (management.Snapshot, error) 
 				if engine.AllowsDirectFallback(policy, pool) {
 					fallback = "direct"
 				}
-				s.Inbounds = append(s.Inbounds, management.InboundPolicy{Name: l.Name, Policy: l.Policy, Pool: l.Pool, KillSwitch: policy.KillSwitchEnabled(), EffectiveFallback: fallback})
+				s.Inbounds = append(s.Inbounds, management.InboundPolicy{Name: l.Name, Policy: l.Policy, Pool: l.Pool, EffectiveFallback: fallback})
 			}
 		}
 	}
@@ -120,7 +120,6 @@ func (m *managedRuntime) Metrics(context.Context) (any, error) {
 	}
 	type inboundMetrics struct {
 		Index             int    `json:"index"`
-		KillSwitch        bool   `json:"kill_switch"`
 		EffectiveFallback string `json:"effective_fallback"`
 	}
 	type watchdogMetrics struct {
@@ -144,7 +143,6 @@ func (m *managedRuntime) Metrics(context.Context) (any, error) {
 		Blocked             uint64           `json:"blocked_total"`
 		SourceFailures      int              `json:"source_failures"`
 		SourceExclusions    int              `json:"source_exclusions"`
-		KillSwitchEnabled   int              `json:"kill_switch_enabled_inbounds"`
 	}
 	v := metrics{Live: m.RecoveryLive(), Ready: len(m.cfg.Pools) > 0, Pools: make([]poolMetrics, 0, min(len(m.cfg.Pools), 4096)), Inbounds: make([]inboundMetrics, 0, min(len(m.cfg.Listeners), 4096)), Truncated: len(m.cfg.Pools) > 4096 || len(m.cfg.Listeners) > 4096, SourceFailures: m.runtime.SourceFailures()}
 	v.SourceExclusions = m.runtime.SourceExclusions()
@@ -182,9 +180,6 @@ func (m *managedRuntime) Metrics(context.Context) (any, error) {
 			if l.Policy != policy.Name {
 				continue
 			}
-			if policy.KillSwitchEnabled() {
-				v.KillSwitchEnabled++
-			}
 			fallback := "block"
 			for _, p := range m.cfg.Pools {
 				if p.Name == l.Pool && engine.AllowsDirectFallback(policy, p) {
@@ -192,7 +187,7 @@ func (m *managedRuntime) Metrics(context.Context) (any, error) {
 				}
 			}
 			if i < 4096 {
-				v.Inbounds = append(v.Inbounds, inboundMetrics{Index: i, KillSwitch: policy.KillSwitchEnabled(), EffectiveFallback: fallback})
+				v.Inbounds = append(v.Inbounds, inboundMetrics{Index: i, EffectiveFallback: fallback})
 			}
 		}
 	}

@@ -34,14 +34,12 @@ type Server struct {
 type Policy struct {
 	Name          string `json:"name"`
 	DefaultAction string `json:"default_action"`
-	KillSwitch    bool   `json:"kill_switch"`
 	Fallback      string `json:"fallback"`
 }
 type InboundPolicy struct {
 	Name              string `json:"name"`
 	Policy            string `json:"policy"`
 	Pool              string `json:"pool"`
-	KillSwitch        bool   `json:"kill_switch"`
 	EffectiveFallback string `json:"effective_fallback"`
 }
 type Snapshot struct {

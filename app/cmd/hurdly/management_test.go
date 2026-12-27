@@ -193,7 +193,10 @@ func TestManagedRuntimeReloadAndControls(t *testing.T) {
 	if code, b := request("POST", "/v1/reload", ""); code != 200 || !strings.Contains(diagnose(), `"reason":"saved"`) {
 		t.Fatal(code, b)
 	}
-	if code, b := request("GET", "/v1/status", ""); code != 200 || !strings.Contains(b, `"name":"p"`) || !strings.Contains(b, `"source_failures":1`) || !strings.Contains(b, `"default_action":"block"`) || !strings.Contains(b, `"kill_switch":true`) {
+	if code, b := request("GET", "/v1/status", ""); code != 200 || !strings.Contains(b, `"name":"p"`) || !strings.Contains(b, `"source_failures":1`) || !strings.Contains(b, `"default_action":"block"`) || strings.Contains(b, `"kill_switch"`) || !strings.Contains(b, `"fallback":"block"`) {
+		t.Fatal(code, b)
+	}
+	if code, b := request("GET", "/v1/metrics", ""); code != 200 || strings.Contains(b, "kill_switch") || !strings.Contains(b, `"effective_fallback"`) {
 		t.Fatal(code, b)
 	}
 	stop()
