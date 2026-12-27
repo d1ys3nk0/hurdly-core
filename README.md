@@ -18,9 +18,9 @@ Build a local image with `docker build -t hurdly:local app`, then start the defa
 
 ## Identity and releases
 
-The command is `hurdly`, the Go module is `github.com/d1ys3nk0/hurdly-core/app`, and the planned container image is `ghcr.io/d1ys3nk0/hurdly`. Hurdly does not depend on SBM.
+The command is `hurdly`, the Go module is `github.com/d1ys3nk0/hurdly-core/app`, and the release container image is `ghcr.io/d1ys3nk0/hurdly`. Hurdly does not depend on SBM.
 
-Releases use a single canonical `vMAJOR.MINOR.PATCH` version across components. Development builds report `dev`; release tooling must set the command's version consistently. No release automation is included.
+Releases use a single canonical `vMAJOR.MINOR.PATCH` version across components. Development builds report `dev`; release tooling must set the command's version consistently. See [release instructions](RELEASE.md) for building CLI archives, corresponding source and the multi-platform image.
 
 ## License and dependencies
 
