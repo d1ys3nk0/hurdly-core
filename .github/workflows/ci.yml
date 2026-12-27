@@ -25,7 +25,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: '1.26.x'
+          go-version: '1.26.0'
           cache-dependency-path: app/go.sum
       - name: Install Task
         run: go install github.com/go-task/task/v3/cmd/task@v3.55.0
@@ -70,7 +70,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: '1.26.x'
+          go-version: '1.26.0'
           cache-dependency-path: app/go.sum
       - name: Record toolchain
         run: go version
@@ -93,13 +93,14 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: '1.26.x'
+          go-version: '1.26.0'
           cache-dependency-path: app/go.sum
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Build and verify release archives
         run: |
           python3 -B -m unittest scripts/test_release.py
           mkdir dist
+          if [ -f "RELEASE-NOTES-$VERSION.md" ]; then cp "RELEASE-NOTES-$VERSION.md" dist/release-notes.md; fi
           python3 scripts/release.py "$VERSION" dist/assets --image-context image
           (cd dist/assets && sha256sum -c SHA256SUMS)
           test "$(image/amd64/hurdly version)" = "$VERSION"
@@ -163,8 +164,10 @@ jobs:
           docker pull "$ref"
           test "$(docker run --rm --network none "$ref" version)" = "$VERSION"
           if ! gh release view "$VERSION" >/dev/null 2>&1; then
+            printf "Linux amd64 and arm64 image: \`%s\` (\`%s\`).\n\n" "$ref" "$digest" > release-body.md
+            if [ -f release-notes.md ]; then cat release-notes.md >> release-body.md; fi
             gh release create "$VERSION" --verify-tag --draft --title "Hurdly Core $VERSION" \
-              --generate-notes --notes "Linux amd64 and arm64 image: \`$ref\` (\`$digest\`)."
+              --generate-notes --notes-file release-body.md
           fi
           if [ "$(gh release view "$VERSION" --json isDraft --jq .isDraft)" = true ]; then
             gh release upload "$VERSION" assets/* --clobber

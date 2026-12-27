@@ -69,7 +69,7 @@ def image_context(source, work, dest):
     for arch in ("amd64", "arm64"):
         shutil.copytree(work / f"linux-{arch}", dest / arch)
     shutil.copy(source / "app/examples/docker-gateway.json", dest / "gateway.json")
-    (dest / "Dockerfile").write_text("""FROM --platform=$BUILDPLATFORM golang:1.26 AS certs
+    (dest / "Dockerfile").write_text("""FROM --platform=$BUILDPLATFORM golang:1.26.0 AS certs
 FROM scratch
 ARG TARGETARCH
 COPY --from=certs /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt

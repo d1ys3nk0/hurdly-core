@@ -33,6 +33,7 @@ class ReleaseTest(unittest.TestCase):
                     self.assertEqual(archive.extractfile("hurdly").read(),
                                      (root / "image" / arch / "hurdly").read_bytes())
             self.assertEqual((root / "image/gateway.json").read_text(), "{}")
+            self.assertIn("golang:1.26.0 AS certs", (root / "image/Dockerfile").read_text())
             lines = (out / "SHA256SUMS").read_text().splitlines()
             self.assertEqual(len(lines), 6)
             for line in lines:
