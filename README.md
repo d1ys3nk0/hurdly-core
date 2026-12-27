@@ -2,6 +2,12 @@
 
 Hurdly is an independent proxy gateway and VPN project. The entrypoint runs an embedded sing-box engine with a portable Hurdly configuration or a raw sing-box JSON configuration. Portable configuration supports policies, pools and optional authenticated local controls; see [management controls](app/docs/management.md).
 
+## Downloads
+
+[GitHub releases](https://github.com/d1ys3nk0/hurdly-core/releases) provide Linux and Darwin CLI archives for amd64 and arm64, Windows amd64, source with vendored dependencies and SHA-256 checksums. The Linux image is available as `ghcr.io/d1ys3nk0/hurdly:v0.1.0`. Its default configuration is a loopback-only direct HTTP proxy.
+
+For proxy pools, start with the [resilient gateway example](app/examples/resilient.json). Replace the placeholder probe targets and supply a subscription. Review the [configuration](app/docs/configuration.md) before allowing independent health checks to contact those targets directly. See [monitoring](app/docs/monitoring.md) for per-provider transfers and [management](app/docs/management.md) for pool counts and recovery liveness.
+
 ## Build and test
 
 Install Go 1.26 or later and [Task](https://taskfile.dev/). The module lives in `app/` and has no Apple assets. From the repository root, run `task check`. To work in the application independently, run `task check` from `app/`. The resulting executable is `app/bin/hurdly`; run `app/bin/hurdly version` to inspect its version, or `app/bin/hurdly run config.json` to run a sing-box configuration in the foreground. Stop it with SIGINT or SIGTERM. The same executable supports portable Hurdly and raw sing-box configuration.

@@ -9,7 +9,7 @@ docker run --rm --read-only --network host hurdly:local
 
 Configure a client to use `http://127.0.0.1:8080` as its HTTP proxy. The bundled configuration routes directly to destinations; it does not provide VPN tunneling or upstream proxy selection. The proxy has no authentication. The host network lets the proxy bind directly to host loopback instead of exposing an unauthenticated listener on a Docker bridge. This requires Docker host networking. On Linux, the address is on the Docker host. On OrbStack, it is in the Linux VM and is not reachable at macOS loopback; connect from the VM or use a platform-specific forwarding configuration. Other processes sharing the host network namespace can reach the proxy.
 
-To inspect the version without starting the gateway, run `docker run --rm hurdly:local version`. The planned registry image name is `ghcr.io/d1ys3nk0/hurdly`.
+To inspect the version without starting the gateway, run `docker run --rm hurdly:local version`. For a published build, use a versioned image such as `ghcr.io/d1ys3nk0/hurdly:v0.1.0`. Use `hurdly live` inside a running managed container to check recovery progress.
 
 The default version is `dev`. Release builders can pass `--build-arg VERSION=v1.2.3`; pass `--build-arg REVISION=<commit>` to identify the source revision in the image label. Use only public values, never secrets. The revision defaults to `unknown`. The image embeds the engine and uses the same `with_quic,with_utls` tags as the app build. It runs as UID and GID 65532, includes the system CA bundle, and starts the executable directly so it receives termination signals. The image contains no shell.
 

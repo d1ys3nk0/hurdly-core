@@ -1,6 +1,6 @@
 # Publishing Hurdly Core
 
-Use an approved, tested commit on main. Confirm the version is unused in Git tags, GitHub Releases and GHCR. Never replace a published tag. Use Python 3.12+, Go 1.26+, Docker Buildx and the GitHub CLI. Run the following in a POSIX shell at the repository root.
+Use an approved, tested commit on main. Confirm the version is unused in Git tags, GitHub Releases and GHCR. Never replace a published tag. Use Python 3.12+, Go 1.26+, Docker Buildx with a multi-platform builder and the GitHub CLI. Run the following in a POSIX shell at the repository root.
 
 ```sh
 set -eu
@@ -33,7 +33,7 @@ for arch in amd64 arm64; do
   mkdir "$work/image/$arch"
   tar -xzf "$work/assets/hurdly-$version-linux-$arch.tar.gz" -C "$work/image/$arch"
 done
-git show "$revision:app/examples/docker-gateway.json" > "$work/image/gateway.json"
+git show "${revision}:app/examples/docker-gateway.json" > "$work/image/gateway.json"
 cat > "$work/image/Dockerfile" <<'DOCKER'
 FROM --platform=$BUILDPLATFORM golang:1.26 AS certs
 FROM scratch
