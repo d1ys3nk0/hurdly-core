@@ -362,11 +362,22 @@ func (m *managedRuntime) withScrape(next http.Handler, token string) http.Handle
 		fmt.Fprintf(&body, "# TYPE hurdly_source_exclusions gauge\nhurdly_source_exclusions %d\n", m.runtime.SourceExclusions())
 		reasons := m.runtime.SourceExclusionReasons()
 		fmt.Fprintf(&body, "# TYPE hurdly_source_exclusions_by_reason gauge\nhurdly_source_exclusions_by_reason{reason=\"malformed\"} %d\nhurdly_source_exclusions_by_reason{reason=\"unsupported\"} %d\n", reasons.Malformed, reasons.Unsupported)
+		fmt.Fprintln(&body, "# TYPE hurdly_pool_selected_median_seconds gauge")
+		fmt.Fprintln(&body, "# TYPE hurdly_pool_selection_available gauge")
+		fmt.Fprintln(&body, "# TYPE hurdly_pool_selection_switches_total counter")
 		fmt.Fprintln(&body, "# TYPE hurdly_pool_active gauge")
 		fmt.Fprintln(&reserve, "# TYPE hurdly_pool_reserve gauge")
 		for i, p := range pools {
 			// A configured pool awaiting its first inventory has no admitted members.
 			state, _ := m.runtime.Snapshot(p.Name)
+			median, switches, available := m.runtime.RankingStats(p.Name)
+			availability := 0
+			if available {
+				availability = 1
+			}
+			fmt.Fprintf(&body, "hurdly_pool_selected_median_seconds{pool=\"%d\"} %g\n", i, median.Seconds())
+			fmt.Fprintf(&body, "hurdly_pool_selection_available{pool=\"%d\"} %d\n", i, availability)
+			fmt.Fprintf(&body, "hurdly_pool_selection_switches_total{pool=\"%d\"} %d\n", i, switches)
 			fmt.Fprintf(&reserve, "hurdly_pool_reserve{pool=\"%d\"} %d\n", i, len(state.Reserve))
 			fmt.Fprintf(&body, "hurdly_pool_active{pool=\"%d\"} %d\n", i, len(state.Active))
 		}

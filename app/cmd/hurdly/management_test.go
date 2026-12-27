@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/d1ys3nk0/hurdly-core/app/internal/config"
+	"github.com/d1ys3nk0/hurdly-core/app/internal/engine"
 	"github.com/d1ys3nk0/hurdly-core/app/internal/management"
 	"github.com/d1ys3nk0/hurdly-core/app/internal/routing"
 	"github.com/d1ys3nk0/hurdly-core/app/internal/watchdog"
@@ -150,7 +151,7 @@ func TestManagedRuntimeReloadAndControls(t *testing.T) {
 			t.Fatal(err)
 		}
 		if endpoint == "/v1/prometheus" {
-			if resp.StatusCode != 200 || !strings.Contains(string(data), `hurdly_pool_active{pool="0"} 0`) || !strings.Contains(string(data), "hurdly_source_exclusions 0") || !strings.Contains(string(data), `hurdly_source_exclusions_by_reason{reason="malformed"} 0`) || !strings.Contains(string(data), `hurdly_source_exclusions_by_reason{reason="unsupported"} 0`) || !strings.Contains(string(data), "hurdly_source_last_success_timestamp_seconds 0") || !strings.Contains(string(data), "hurdly_recovery_live ") || strings.Contains(string(data), "missing") {
+			if resp.StatusCode != 200 || !strings.Contains(string(data), `hurdly_pool_active{pool="0"} 0`) || !strings.Contains(string(data), "hurdly_source_exclusions 0") || !strings.Contains(string(data), `hurdly_source_exclusions_by_reason{reason="malformed"} 0`) || !strings.Contains(string(data), `hurdly_source_exclusions_by_reason{reason="unsupported"} 0`) || !strings.Contains(string(data), "hurdly_source_last_success_timestamp_seconds 0") || !strings.Contains(string(data), "hurdly_recovery_live ") || !strings.Contains(string(data), `hurdly_pool_selected_median_seconds{pool="0"} 0`) || !strings.Contains(string(data), `hurdly_pool_selection_switches_total{pool="0"} 0`) || strings.Contains(string(data), "missing") {
 				t.Fatalf("scrape: %d %s", resp.StatusCode, data)
 			}
 		} else if resp.StatusCode != 401 {
@@ -1044,5 +1045,51 @@ func TestActivePolicyEndpointRequiresControlCredential(t *testing.T) {
 		if rec.Code != tc.want {
 			t.Fatalf("token %q: got %d", tc.token, rec.Code)
 		}
+	}
+}
+
+func TestScrapeReportsSanitizedNonzeroExclusionReasons(t *testing.T) {
+	dir := t.TempDir()
+	sourcePath := filepath.Join(dir, "source")
+	if err := os.WriteFile(sourcePath, []byte("socks://127.0.0.1:1\nunknown://secret.invalid:1234\nmalformed-secret"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	address := listener.Addr().String()
+	listener.Close()
+	path := filepath.Join(dir, "config.json")
+	data := fmt.Sprintf(`{"sources":[{"name":"s","path":%q,"skip_invalid":true}],"health_profiles":[{"name":"h","rounds":1,"successes":1}],"pools":[{"name":"p","sources":["s"],"health_profile":"h"}],"policies":[{"name":"r","default_action":"block"}],"listeners":[{"name":"l","type":"http","listen":%q,"pool":"p","policy":"r","allowed_sources":["127.0.0.0/8"]}]}`, sourcePath, address)
+	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, err := engine.StartPortableRuntime(context.Background(), cfg, engine.PortableOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+	deadline := time.Now().Add(5 * time.Second)
+	for rt.SourceExclusions() != 2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	m := &managedRuntime{runtime: rt, cfg: cfg}
+	req := httptest.NewRequest("GET", "/v1/prometheus", nil)
+	req.Header.Set("Authorization", "Bearer synthetic-token")
+	w := httptest.NewRecorder()
+	m.withScrape(http.NotFoundHandler(), "synthetic-token").ServeHTTP(w, req)
+	body := w.Body.String()
+	for _, want := range []string{`hurdly_source_exclusions_by_reason{reason="malformed"} 1`, `hurdly_source_exclusions_by_reason{reason="unsupported"} 1`} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("missing %s: %s", want, body)
+		}
+	}
+	if strings.Contains(body, "secret") {
+		t.Fatal("scrape exposed source content")
 	}
 }

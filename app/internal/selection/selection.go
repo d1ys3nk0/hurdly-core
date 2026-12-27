@@ -22,6 +22,7 @@ type Selector struct {
 	pinMu         sync.Mutex
 	mode, current string
 	next          uint64
+	switches      uint64
 	pool          *pool.Pool
 	candidates    map[string]candidateroute.Candidate
 	loads         map[string]uint64
@@ -47,6 +48,22 @@ func New(mode string, p *pool.Pool, candidates []candidateroute.Candidate) (*Sel
 		s.candidates[c.ID()] = c
 	}
 	return s, nil
+}
+
+// RankingStats reports the dynamic fastest selection without exposing its identity.
+// A selection is available only after a flow has chosen a currently active member.
+func (s *Selector) RankingStats() (time.Duration, uint64, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.mode != "fastest" || !s.pool.DynamicRanking() || s.current == "" {
+		return 0, s.switches, false
+	}
+	for _, member := range s.pool.Snapshot().Active {
+		if member.ID == s.current && member.Median > 0 {
+			return member.Median, s.switches, true
+		}
+	}
+	return 0, s.switches, false
 }
 
 // Select returns a candidate already admitted by the latest pool snapshot.
@@ -171,6 +188,9 @@ func (s *Selector) selectID(snapshot pool.Snapshot) (string, error) {
 						}
 					}
 				}
+			}
+			if s.current != "" && s.current != best.ID {
+				s.switches++
 			}
 			s.current = best.ID
 		}
@@ -297,7 +317,7 @@ func (s *Selector) InheritState(old *Selector) error {
 		return errors.New("invalid prior selector")
 	}
 	old.mu.Lock()
-	mode, current := old.mode, old.current
+	mode, current, switches := old.mode, old.current, old.switches
 	sticky := old.sticky
 	if sticky.entries != nil {
 		sticky.entries = make(map[string]assignment, len(old.sticky.entries))
@@ -319,6 +339,7 @@ func (s *Selector) InheritState(old *Selector) error {
 	}
 	if mode == "manual" || mode == "fastest" {
 		s.current = current
+		s.switches = switches
 	}
 	return nil
 }

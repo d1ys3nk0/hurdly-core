@@ -108,6 +108,34 @@ func TestQualifiedRotationAndManualPin(t *testing.T) {
 		if err != nil || got.ID() != challenger.ID() {
 			t.Fatal("299ms should switch")
 		}
+		// 601ns has a half-duration boundary of 300.5ns: 301 retains,
+		// while 300 is strictly below the threshold.
+		odd, err := selection.New("fastest", rankedPool, candidates)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := odd.InheritState(refreshed); err != nil {
+			t.Fatal(err)
+		}
+		recordDuration := func(id string, d time.Duration) {
+			for i := 0; i < 5; i++ {
+				rankedPool.RecordCandidateProbe(id, health.Decision{Eligible: true, Results: [][]health.Measurement{{{OK: true, Duration: d}}}})
+			}
+		}
+		recordDuration(challenger.ID(), 601*time.Nanosecond)
+		recordDuration(incumbent.ID(), 301*time.Nanosecond)
+		if got, err := odd.Select(); err != nil || got.ID() != challenger.ID() {
+			t.Fatal("301ns should retain a 601ns incumbent")
+		}
+		recordDuration(incumbent.ID(), 300*time.Nanosecond)
+		if got, err := odd.Select(); err != nil || got.ID() != incumbent.ID() {
+			t.Fatal("300ns should replace a 601ns incumbent")
+		}
+		record(challenger.ID(), 299)
+		median, switches, ok := refreshed.RankingStats()
+		if !ok || median != 299*time.Millisecond || switches != 1 {
+			t.Fatalf("ranking stats: median=%v switches=%d available=%v", median, switches, ok)
+		}
 
 	}
 	failover, err := selection.New("failover", p, candidates)

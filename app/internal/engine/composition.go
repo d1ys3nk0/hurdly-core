@@ -332,6 +332,17 @@ func (r *PortableRuntime) Snapshot(name string) (pool.Snapshot, error) {
 	return p.pool.Snapshot(), nil
 }
 
+// RankingStats reports the current dynamic fastest selection without its identity.
+func (r *PortableRuntime) RankingStats(name string) (time.Duration, uint64, bool) {
+	r.mu.RLock()
+	p := r.pools[name]
+	r.mu.RUnlock()
+	if p == nil || p.selector == nil {
+		return 0, 0, false
+	}
+	return p.selector.RankingStats()
+}
+
 // control registers an operation before Close can begin waiting.
 func (r *PortableRuntime) control(ctx context.Context, name string) (context.Context, *runtimePool, func(), error) {
 	r.mu.Lock()
