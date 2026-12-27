@@ -20,6 +20,9 @@ func TestSourceExclusionsTrackLatestImport(t *testing.T) {
 	if got := r.SourceExclusions(); got != 2 {
 		t.Fatalf("got %d exclusions, want 2", got)
 	}
+	if got := r.SourceExclusionReasons(); got.Malformed != 1 || got.Unsupported != 1 {
+		t.Fatalf("reason counts: %+v", got)
+	}
 	input.Data = []byte("socks://example.invalid:1080")
 	if _, err := source.Import(context.Background(), []source.Input{input}, r.observeSourceExclusions(source.Options{})); err != nil {
 		t.Fatal(err)
