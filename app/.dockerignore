@@ -7,3 +7,6 @@ cmd/**
 internal/**
 !cmd/**/*.go
 !internal/**/*.go
+!examples
+examples/**
+!examples/docker-gateway.json
