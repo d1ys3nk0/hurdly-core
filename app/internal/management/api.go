@@ -45,15 +45,16 @@ type InboundPolicy struct {
 	EffectiveFallback string `json:"effective_fallback"`
 }
 type Snapshot struct {
-	ActiveDirect   int64             `json:"active_direct"`
-	ActiveFallback int               `json:"active_fallback"`
-	Inbounds       []InboundPolicy   `json:"inbounds"`
-	SourceFailures int               `json:"source_failures"`
-	BlockedReasons map[string]uint64 `json:"blocked_reasons"`
-	Policies       []Policy          `json:"policies"`
-	Running        bool              `json:"running"`
-	Pools          []Pool            `json:"pools"`
-	Servers        []Server          `json:"servers"`
+	FallbackActivations uint64            `json:"fallback_activations_total"`
+	ActiveDirect        int64             `json:"active_direct"`
+	ActiveFallback      int               `json:"active_fallback"`
+	Inbounds            []InboundPolicy   `json:"inbounds"`
+	SourceFailures      int               `json:"source_failures"`
+	BlockedReasons      map[string]uint64 `json:"blocked_reasons"`
+	Policies            []Policy          `json:"policies"`
+	Running             bool              `json:"running"`
+	Pools               []Pool            `json:"pools"`
+	Servers             []Server          `json:"servers"`
 }
 type ActivePolicy struct {
 	Generation uint64          `json:"generation"`

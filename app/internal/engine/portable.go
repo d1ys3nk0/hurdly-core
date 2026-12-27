@@ -117,7 +117,11 @@ func (d *portableDispatcher) NewConnection(ctx context.Context, conn net.Conn, m
 				d.directTCP(ctx, conn, m, close, decision)
 				return
 			}
-			d.block("pool_unavailable")
+			if errors.Is(err, selection.ErrRestricted) {
+				d.block("selection_restricted")
+			} else {
+				d.block("pool_unavailable")
+			}
 			_ = N.CloseOnHandshakeFailure(conn, close, errors.New("route unavailable"))
 			return
 		}
@@ -202,8 +206,9 @@ func trackCounter(ctx context.Context, close N.CloseHandlerFunc, counter *atomic
 }
 
 type blockedCounters struct {
-	mu     sync.Mutex
-	values map[string]uint64
+	onChange func()
+	mu       sync.Mutex
+	values   map[string]uint64
 }
 
 func (d *portableDispatcher) block(reason string) {
@@ -213,6 +218,9 @@ func (d *portableDispatcher) block(reason string) {
 	d.blocked.mu.Lock()
 	defer d.blocked.mu.Unlock()
 	d.blocked.values[reason]++
+	if d.blocked.onChange != nil {
+		d.blocked.onChange()
+	}
 }
 func (d *portableDispatcher) directFallback(v routing.Decision) bool {
 	return v.AllowDirectFallback && d.fallbackAllowed[v.Inbound]
@@ -246,10 +254,12 @@ func (d *portableDispatcher) directUDP(ctx context.Context, conn N.PacketConn, m
 
 // fallbackRegistry fences fallback registration against policy reload.
 type fallbackRegistry struct {
-	gate  sync.Mutex
-	mu    sync.Mutex
-	next  uint64
-	flows map[uint64]func()
+	onChange    func()
+	activations uint64
+	gate        sync.Mutex
+	mu          sync.Mutex
+	next        uint64
+	flows       map[uint64]func()
 }
 
 func (d *portableDispatcher) registerFallback(decision routing.Decision, shutdown func(), close N.CloseHandlerFunc) (N.CloseHandlerFunc, bool) {
@@ -265,13 +275,23 @@ func (d *portableDispatcher) registerFallback(decision routing.Decision, shutdow
 		f.mu.Unlock()
 		return close, false
 	}
+	if len(f.flows) == 0 {
+		f.activations++
+		if f.onChange != nil {
+			f.onChange()
+		}
+	}
 	f.next++
 	id := f.next
 	f.flows[id] = shutdown
 	f.mu.Unlock()
 	return func(err error) {
 		f.mu.Lock()
+		_, exists := f.flows[id]
 		delete(f.flows, id)
+		if exists && len(f.flows) == 0 && f.onChange != nil {
+			f.onChange()
+		}
 		f.mu.Unlock()
 		if close != nil {
 			close(err)
@@ -376,7 +396,11 @@ allowed:
 				d.directUDP(ctx, conn, m, close, decision)
 				return
 			}
-			d.block("pool_unavailable")
+			if errors.Is(err, selection.ErrRestricted) {
+				d.block("selection_restricted")
+			} else {
+				d.block("pool_unavailable")
+			}
 			_ = N.CloseOnHandshakeFailure(conn, close, errors.New("route unavailable"))
 			return
 		}
@@ -477,6 +501,7 @@ type PortableOptions struct {
 	flows         *flowCounters
 	Decider       routing.Decider
 	OnSelected    func(routing.Decision, string)
+	OnStateChange func()
 }
 
 // StartPortable starts with caller-supplied static pool exits.

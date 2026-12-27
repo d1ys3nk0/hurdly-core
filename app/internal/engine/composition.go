@@ -89,10 +89,10 @@ func startPortableRuntimeWithSourceOptions(ctx context.Context, c *config.Config
 		return nil, err
 	}
 	registry := &selectorRegistry{values: map[string]*selection.Selector{}}
-	counters := &blockedCounters{values: map[string]uint64{}}
+	counters := &blockedCounters{values: map[string]uint64{}, onChange: options.OnStateChange}
 	options.blocked = counters
 	options.flows = &flowCounters{}
-	options.fallbackFlows = &fallbackRegistry{flows: map[uint64]func(){}}
+	options.fallbackFlows = &fallbackRegistry{flows: map[uint64]func(){}, onChange: options.OnStateChange}
 	instance, err := startPortable(ctx, c, nil, registry, options)
 	if err != nil {
 		return nil, err
@@ -424,6 +424,9 @@ func (r *PortableRuntime) ReloadPolicy(reload func(before func()) error) error {
 		f.mu.Lock()
 		flows := f.flows
 		f.flows = map[uint64]func(){}
+		if len(flows) > 0 && f.onChange != nil {
+			f.onChange()
+		}
 		f.mu.Unlock()
 		for _, closeFlow := range flows {
 			closeFlow()
@@ -441,4 +444,11 @@ func (r *PortableRuntime) ActiveDirectFlows() (int64, int) {
 	r.fallbackFlows.mu.Lock()
 	defer r.fallbackFlows.mu.Unlock()
 	return r.flows.direct.Load(), len(r.fallbackFlows.flows)
+}
+
+// FallbackActivations reports transitions from no active fallback flows to at least one.
+func (r *PortableRuntime) FallbackActivations() uint64 {
+	r.fallbackFlows.mu.Lock()
+	defer r.fallbackFlows.mu.Unlock()
+	return r.fallbackFlows.activations
 }

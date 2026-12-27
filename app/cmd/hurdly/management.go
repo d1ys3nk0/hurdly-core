@@ -47,6 +47,7 @@ func (m *managedRuntime) Snapshot(context.Context) (management.Snapshot, error) 
 	defer m.mu.Unlock()
 	s := management.Snapshot{Running: true, SourceFailures: m.runtime.SourceFailures(), BlockedReasons: m.runtime.BlockedReasons()}
 	s.ActiveDirect, s.ActiveFallback = m.runtime.ActiveDirectFlows()
+	s.FallbackActivations = m.runtime.FallbackActivations()
 	for _, p := range m.cfg.Policies {
 		action := p.DefaultAction
 		if action == "" {
@@ -129,20 +130,21 @@ func (m *managedRuntime) Metrics(context.Context) (any, error) {
 		AgeSeconds *float64        `json:"age_seconds"`
 	}
 	type metrics struct {
-		ActiveDirect      int64            `json:"active_direct"`
-		ActiveFallback    int              `json:"active_fallback"`
-		Watchdog          watchdogMetrics  `json:"watchdog"`
-		Live              bool             `json:"live"`
-		Ready             bool             `json:"ready"`
-		Pools             []poolMetrics    `json:"pools"`
-		Inbounds          []inboundMetrics `json:"inbounds"`
-		Truncated         bool             `json:"truncated"`
-		TCP               int64            `json:"active_tcp"`
-		UDP               int64            `json:"active_udp"`
-		Blocked           uint64           `json:"blocked_total"`
-		SourceFailures    int              `json:"source_failures"`
-		SourceExclusions  int              `json:"source_exclusions"`
-		KillSwitchEnabled int              `json:"kill_switch_enabled_inbounds"`
+		FallbackActivations uint64           `json:"fallback_activations_total"`
+		ActiveDirect        int64            `json:"active_direct"`
+		ActiveFallback      int              `json:"active_fallback"`
+		Watchdog            watchdogMetrics  `json:"watchdog"`
+		Live                bool             `json:"live"`
+		Ready               bool             `json:"ready"`
+		Pools               []poolMetrics    `json:"pools"`
+		Inbounds            []inboundMetrics `json:"inbounds"`
+		Truncated           bool             `json:"truncated"`
+		TCP                 int64            `json:"active_tcp"`
+		UDP                 int64            `json:"active_udp"`
+		Blocked             uint64           `json:"blocked_total"`
+		SourceFailures      int              `json:"source_failures"`
+		SourceExclusions    int              `json:"source_exclusions"`
+		KillSwitchEnabled   int              `json:"kill_switch_enabled_inbounds"`
 	}
 	v := metrics{Live: m.RecoveryLive(), Ready: len(m.cfg.Pools) > 0, Pools: make([]poolMetrics, 0, min(len(m.cfg.Pools), 4096)), Inbounds: make([]inboundMetrics, 0, min(len(m.cfg.Listeners), 4096)), Truncated: len(m.cfg.Pools) > 4096 || len(m.cfg.Listeners) > 4096, SourceFailures: m.runtime.SourceFailures()}
 	v.SourceExclusions = m.runtime.SourceExclusions()
@@ -171,6 +173,7 @@ func (m *managedRuntime) Metrics(context.Context) (any, error) {
 	}
 	v.TCP, v.UDP = m.runtime.ActiveFlows()
 	v.ActiveDirect, v.ActiveFallback = m.runtime.ActiveDirectFlows()
+	v.FallbackActivations = m.runtime.FallbackActivations()
 	for _, count := range m.runtime.BlockedReasons() {
 		v.Blocked += count
 	}
@@ -393,7 +396,7 @@ func startManaged(ctx context.Context, path string, c *config.Config) (*engine.P
 	}
 	hub, _ := management.NewHub(16, 16)
 	m := &managedRuntime{cfg: c, path: path, hub: hub, router: router, overridePath: os.Getenv("HURDLY_OVERRIDES_FILE"), observed: make(map[routing.Decision]string)}
-	runtime, err := engine.StartPortableRuntime(ctx, c, engine.PortableOptions{Decider: m, OnSelected: func(d routing.Decision, id string) {
+	runtime, err := engine.StartPortableRuntime(ctx, c, engine.PortableOptions{Decider: m, OnStateChange: hub.Publish, OnSelected: func(d routing.Decision, id string) {
 		m.observedMu.Lock()
 		if len(m.observed) >= 256 {
 			m.observed = make(map[routing.Decision]string)

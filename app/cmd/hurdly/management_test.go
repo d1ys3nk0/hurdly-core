@@ -646,7 +646,7 @@ func TestReloadRevokesOnlyEstablishedDirectFallback(t *testing.T) {
 		t.Fatal(e)
 	}
 	status.Body.Close()
-	if activity["active_direct"] != float64(1) || activity["active_fallback"] != float64(1) {
+	if activity["active_direct"] != float64(1) || activity["active_fallback"] != float64(1) || activity["fallback_activations_total"] != float64(1) {
 		t.Fatalf("activity: %v", activity)
 	}
 
