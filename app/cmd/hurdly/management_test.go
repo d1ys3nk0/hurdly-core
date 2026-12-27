@@ -904,3 +904,78 @@ func TestStatusEffectiveFallbackByInbound(t *testing.T) {
 		}
 	}
 }
+
+func TestActivePolicySnapshotTracksOverrideGeneration(t *testing.T) {
+	cfg := &config.Config{Policies: []config.Policy{{Name: "r"}}, Listeners: []config.Listener{{Name: "l", Policy: "r", Pool: "p"}}}
+	router, err := routing.NewDispatcher(cfg, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, generation := router.ActiveConfig()
+	if len(first.Policies[0].Rules) != 0 {
+		t.Fatal("unexpected initial rules")
+	}
+	if err := router.Update("r", []config.Rule{{Domain: "example.test", Action: "block"}}); err != nil {
+		t.Fatal(err)
+	}
+	next, nextGeneration := router.ActiveConfig()
+	if nextGeneration <= generation || len(next.Policies[0].Rules) != 1 || next.Policies[0].Rules[0].Action != "block" {
+		t.Fatal("override not reflected in generation snapshot")
+	}
+	if len(first.Policies[0].Rules) != 0 {
+		t.Fatal("prior snapshot mutated")
+	}
+}
+
+func TestActivePolicyReportsGenerationAndOverride(t *testing.T) {
+	cfg := &config.Config{Sources: []config.Source{{Name: "s", Path: "private"}}, HealthProfiles: []config.HealthProfile{{Name: "h", Rounds: 1, Successes: 1}}, Pools: []config.Pool{{Name: "p", Sources: []string{"s"}, HealthProfile: "h"}}, Policies: []config.Policy{{Name: "r"}}, Listeners: []config.Listener{{Name: "l", Type: "http", Listen: "127.0.0.1:8080", Policy: "r", Pool: "p", AllowedSources: []string{"127.0.0.0/8"}}}}
+	router, err := routing.NewDispatcher(cfg, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := &managedRuntime{router: router}
+	before, err := m.ActivePolicy(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := router.Update("r", []config.Rule{{Domain: "example.test", Action: "block"}}); err != nil {
+		t.Fatal(err)
+	}
+	after, err := m.ActivePolicy(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Generation <= before.Generation || !strings.Contains(string(after.Snapshot), "example.test") || strings.Contains(string(after.Snapshot), "private") {
+		t.Fatal("active policy snapshot is stale or leaks source")
+	}
+}
+
+func TestActivePolicyEndpointRequiresControlCredential(t *testing.T) {
+	cfg := &config.Config{Sources: []config.Source{{Name: "s", Path: "x"}}, HealthProfiles: []config.HealthProfile{{Name: "h", Rounds: 1, Successes: 1}}, Pools: []config.Pool{{Name: "p", Sources: []string{"s"}, HealthProfile: "h"}}, Policies: []config.Policy{{Name: "r"}}, Listeners: []config.Listener{{Name: "l", Type: "http", Listen: "127.0.0.1:8080", Policy: "r", Pool: "p", AllowedSources: []string{"127.0.0.0/8"}}}}
+	router, err := routing.NewDispatcher(cfg, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hub, err := management.NewHub(2, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler, err := management.HandlerWithEvents("control", "events", &managedRuntime{router: router}, hub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		token string
+		want  int
+	}{{"", http.StatusUnauthorized}, {"events", http.StatusUnauthorized}, {"control", http.StatusOK}} {
+		req := httptest.NewRequest("GET", "/v1/active-policy", nil)
+		if tc.token != "" {
+			req.Header.Set("Authorization", "Bearer "+tc.token)
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != tc.want {
+			t.Fatalf("token %q: got %d", tc.token, rec.Code)
+		}
+	}
+}

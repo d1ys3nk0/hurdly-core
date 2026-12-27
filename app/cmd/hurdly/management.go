@@ -19,6 +19,7 @@ import (
 	"github.com/d1ys3nk0/hurdly-core/app/internal/config"
 	"github.com/d1ys3nk0/hurdly-core/app/internal/engine"
 	"github.com/d1ys3nk0/hurdly-core/app/internal/management"
+	"github.com/d1ys3nk0/hurdly-core/app/internal/policyexport"
 	"github.com/d1ys3nk0/hurdly-core/app/internal/pool"
 	"github.com/d1ys3nk0/hurdly-core/app/internal/routing"
 	"github.com/d1ys3nk0/hurdly-core/app/internal/watchdog"
@@ -87,6 +88,18 @@ func (m *managedRuntime) Snapshot(context.Context) (management.Snapshot, error) 
 		}
 	}
 	return s, nil
+}
+
+// ActivePolicy is diagnostic evidence, not an authorization or update handshake.
+func (m *managedRuntime) ActivePolicy(context.Context) (management.ActivePolicy, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	c, generation := m.router.ActiveConfig()
+	snapshot, err := policyexport.Export(&c)
+	if err != nil {
+		return management.ActivePolicy{}, err
+	}
+	return management.ActivePolicy{Generation: generation, Snapshot: snapshot}, nil
 }
 
 func (m *managedRuntime) RecoveryLive() bool { return m.runtime.RecoveryLive() }

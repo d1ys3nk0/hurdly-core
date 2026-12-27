@@ -198,3 +198,18 @@ func (d *Dispatcher) ReloadBeforePublish(c *config.Config, before func()) error 
 	d.current.Store(snapshot)
 	return nil
 }
+
+// ActiveConfig returns an isolated snapshot of the effective rules and its
+// process-local generation. The generation is not persistent across restarts.
+func (d *Dispatcher) ActiveConfig() (config.Config, uint64) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	raw, _ := json.Marshal(d.base)
+	var c config.Config
+	_ = json.Unmarshal(raw, &c)
+	for i := range c.Policies {
+		p := &c.Policies[i]
+		p.Rules = append(append([]config.Rule(nil), d.overrides[p.Name]...), p.Rules...)
+	}
+	return c, d.generation
+}

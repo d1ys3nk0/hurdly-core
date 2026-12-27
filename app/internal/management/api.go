@@ -53,6 +53,11 @@ type Snapshot struct {
 	Pools          []Pool            `json:"pools"`
 	Servers        []Server          `json:"servers"`
 }
+type ActivePolicy struct {
+	Generation uint64          `json:"generation"`
+	Snapshot   json.RawMessage `json:"snapshot"`
+}
+
 type Selection struct {
 	Pool   string `json:"pool"`
 	Server string `json:"server"`
@@ -175,6 +180,17 @@ func HandlerWithEvents(token, eventsToken string, backend Backend, hub *Hub) (ht
 		respond(w, nil, ErrUnavailable)
 	})
 	mux.HandleFunc("GET /v1/status", func(w http.ResponseWriter, r *http.Request) { s, e := backend.Snapshot(r.Context()); respond(w, s, e) })
+	mux.HandleFunc("GET /v1/active-policy", func(w http.ResponseWriter, r *http.Request) {
+		b, ok := backend.(interface {
+			ActivePolicy(context.Context) (ActivePolicy, error)
+		})
+		if !ok {
+			respond(w, nil, ErrUnavailable)
+			return
+		}
+		v, err := b.ActivePolicy(r.Context())
+		respond(w, v, err)
+	})
 	mux.HandleFunc("POST /v1/select", func(w http.ResponseWriter, r *http.Request) {
 		var v Selection
 		if !decode(w, r, &v) {
