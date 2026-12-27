@@ -150,7 +150,7 @@ func TestManagedRuntimeReloadAndControls(t *testing.T) {
 			t.Fatal(err)
 		}
 		if endpoint == "/v1/prometheus" {
-			if resp.StatusCode != 200 || !strings.Contains(string(data), `hurdly_pool_active{pool="0"} 0`) || !strings.Contains(string(data), "hurdly_source_exclusions 0") || !strings.Contains(string(data), "hurdly_source_last_success_timestamp_seconds 0") || !strings.Contains(string(data), "hurdly_recovery_live ") || strings.Contains(string(data), "missing") {
+			if resp.StatusCode != 200 || !strings.Contains(string(data), `hurdly_pool_active{pool="0"} 0`) || !strings.Contains(string(data), "hurdly_source_exclusions 0") || !strings.Contains(string(data), `hurdly_source_exclusions_by_reason{reason="malformed"} 0`) || !strings.Contains(string(data), `hurdly_source_exclusions_by_reason{reason="unsupported"} 0`) || !strings.Contains(string(data), "hurdly_source_last_success_timestamp_seconds 0") || !strings.Contains(string(data), "hurdly_recovery_live ") || strings.Contains(string(data), "missing") {
 				t.Fatalf("scrape: %d %s", resp.StatusCode, data)
 			}
 		} else if resp.StatusCode != 401 {

@@ -37,7 +37,7 @@ type PortableRuntime struct {
 	once              sync.Once
 	closeErr          error
 	sourceFailures    int
-	sourceExclusions  int
+	sourceExclusions  source.Report
 	sourceLastSuccess time.Time
 	cancel            context.CancelFunc
 	surveys           sync.WaitGroup
@@ -163,7 +163,7 @@ func (r *PortableRuntime) prepare(ctx context.Context, c *config.Config, registr
 		report.Unsupported += result.report.Unsupported
 	}
 	r.mu.Lock()
-	r.sourceExclusions = report.Malformed + report.Unsupported
+	r.sourceExclusions = report
 	r.mu.Unlock()
 	if sourceOpts.Report != nil {
 		sourceOpts.Report(report)

@@ -360,6 +360,8 @@ func (m *managedRuntime) withScrape(next http.Handler, token string) http.Handle
 		fmt.Fprintf(&body, "# TYPE hurdly_recovery_live gauge\nhurdly_recovery_live %d\n", live)
 		fmt.Fprintf(&body, "# TYPE hurdly_source_failures gauge\nhurdly_source_failures %d\n", m.runtime.SourceFailures())
 		fmt.Fprintf(&body, "# TYPE hurdly_source_exclusions gauge\nhurdly_source_exclusions %d\n", m.runtime.SourceExclusions())
+		reasons := m.runtime.SourceExclusionReasons()
+		fmt.Fprintf(&body, "# TYPE hurdly_source_exclusions_by_reason gauge\nhurdly_source_exclusions_by_reason{reason=\"malformed\"} %d\nhurdly_source_exclusions_by_reason{reason=\"unsupported\"} %d\n", reasons.Malformed, reasons.Unsupported)
 		fmt.Fprintln(&body, "# TYPE hurdly_pool_active gauge")
 		fmt.Fprintln(&reserve, "# TYPE hurdly_pool_reserve gauge")
 		for i, p := range pools {
