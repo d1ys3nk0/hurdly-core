@@ -11,6 +11,7 @@ import (
 	"github.com/d1ys3nk0/hurdly-core/app/core"
 	"github.com/d1ys3nk0/hurdly-core/app/internal/config"
 	"github.com/d1ys3nk0/hurdly-core/app/internal/engine"
+	"github.com/d1ys3nk0/hurdly-core/app/internal/sourcestate"
 )
 
 // version is set by release builds.
@@ -73,6 +74,13 @@ func run(path string) error {
 	var instance interface{ Close() error }
 	var stopControl func()
 	if _, portable := fields["listeners"]; portable {
+		if statePath := os.Getenv("HURDLY_SOURCE_STATE_FILE"); statePath != "" {
+			lock, err := sourcestate.LockGateway(statePath)
+			if err != nil {
+				return err
+			}
+			defer lock.Close()
+		}
 		var running interface {
 			Close() error
 			SourceFailures() int

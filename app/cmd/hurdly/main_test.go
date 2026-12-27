@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -17,6 +18,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/d1ys3nk0/hurdly-core/app/internal/sourcestate"
 )
 
 func TestVersionCommand(t *testing.T) {
@@ -168,7 +171,15 @@ func TestPortableRunColdStart(t *testing.T) {
 		t.Fatal(err)
 	}
 	cmd := exec.Command(binary, "run", path)
-	cmd.Env = []string{"PATH="}
+	stateDir := filepath.Join(t.TempDir(), "private")
+	if err := os.Mkdir(stateDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	state := filepath.Join(stateDir, "state")
+	if err := os.WriteFile(filepath.Join(filepath.Dir(path), "unused"), []byte("socks5://127.0.0.1:1#fixture\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cmd.Env = []string{"PATH=", "HURDLY_SOURCE_STATE_FILE=" + state}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err = cmd.Start(); err != nil {
@@ -198,12 +209,69 @@ func TestPortableRunColdStart(t *testing.T) {
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
+	other, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherAddr := other.Addr().String()
+	other.Close()
+	otherPath := filepath.Join(filepath.Dir(path), "other.json")
+	if err := os.WriteFile(otherPath, []byte(strings.Replace(data, addr, otherAddr, 1)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	duplicateCtx, cancelDuplicate := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancelDuplicate()
+	duplicate := exec.CommandContext(duplicateCtx, binary, "run", otherPath)
+	duplicate.Env = cmd.Env
+	if out, err := duplicate.CombinedOutput(); err == nil || !strings.Contains(string(out), "source state is already in use") {
+		t.Fatalf("duplicate gateway: %v, %s", err, out)
+	}
 	if err = cmd.Process.Signal(os.Interrupt); err != nil {
 		t.Fatal(err)
 	}
 	if err = cmd.Wait(); err != nil {
 		t.Fatalf("stop: %v: %s", err, stderr.String())
 	}
+
+	// Restart after graceful shutdown, then kill the gateway and verify the
+	// operating system releases the lifetime lock without deleting its file.
+	restart := exec.Command(binary, "run", path)
+	restart.Env = cmd.Env
+	if err := restart.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if restart.ProcessState == nil {
+			_ = restart.Process.Kill()
+			_ = restart.Wait()
+		}
+	}()
+	deadline = time.Now().Add(10 * time.Second)
+	for {
+		conn, err := net.DialTimeout("tcp", addr, time.Second)
+		if err == nil {
+			conn.Close()
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("restart listener: %v", err)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if err := restart.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	_ = restart.Wait()
+	lock, err := sourcestate.LockGateway(state)
+	if err != nil {
+		t.Fatalf("lock after forced termination: %v", err)
+	}
+	defer lock.Close()
+	info, err := lock.Stat()
+	if err != nil || info.Mode().Perm() != 0600 {
+		t.Fatalf("gateway lock permissions: %v, %v", info, err)
+	}
+
 }
 
 func TestCheckRejectsUnsupportedActivation(t *testing.T) {
