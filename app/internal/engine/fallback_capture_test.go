@@ -78,7 +78,7 @@ func TestFallbackCapture(t *testing.T) {
 	defer close(done)
 	for _, family := range []struct{ name, ip string }{{"ipv4", "127.0.0.1"}, {"ipv6", "::1"}} {
 		for _, transport := range []string{"tcp", "udp"} {
-			for _, action := range []string{"direct", "block", "proxy"} {
+			for _, action := range []string{"direct", "block", "proxy", "fallback"} {
 				t.Run(family.name+"/"+transport+"/"+action, func(t *testing.T) {
 					network := transport + "4"
 					if family.name == "ipv6" {
@@ -123,7 +123,11 @@ func TestFallbackCapture(t *testing.T) {
 					}
 					addr := probe.Addr().String()
 					probe.Close()
-					cfg := &config.Config{Policies: []config.Policy{{Name: "p", DefaultAction: action}}, Listeners: []config.Listener{{Name: "s", Type: "socks5", Listen: addr, Pool: "missing", Policy: "p", UDP: true, AllowedSources: []string{"127.0.0.0/8"}}}}
+					policy := config.Policy{Name: "p", DefaultAction: action}
+					if action == "fallback" {
+						policy.DefaultAction, policy.Fallback = "proxy", "direct"
+					}
+					cfg := &config.Config{Policies: []config.Policy{policy}, Listeners: []config.Listener{{Name: "s", Type: "socks5", Listen: addr, Pool: "missing", Policy: "p", UDP: true, AllowedSources: []string{"127.0.0.0/8"}}}}
 					box, e := engine.StartPortable(context.Background(), cfg, nil)
 					if e != nil {
 						t.Fatal(e)
@@ -140,7 +144,7 @@ func TestFallbackCapture(t *testing.T) {
 						if e == nil {
 							_, _ = c.Write(marker)
 							c.Close()
-						} else if action == "direct" {
+						} else if action == "direct" || action == "fallback" {
 							t.Fatalf("direct dial: %v", e)
 						}
 					} else {
@@ -198,7 +202,7 @@ func TestFallbackCapture(t *testing.T) {
 					if dropped.Load() != 0 {
 						t.Fatal("capture queue overflow")
 					}
-					if found != (action == "direct") {
+					if found != (action == "direct" || action == "fallback") {
 						t.Fatalf("captured destination payload=%v for %s", found, action)
 					}
 					t.Logf("destination payload captured: %v", found)
