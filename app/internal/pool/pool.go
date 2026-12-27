@@ -336,6 +336,49 @@ func (p *Pool) survey(ctx context.Context, c Config, candidates []Candidate, eva
 	}
 	jobs := make(chan Candidate)
 	results := make(chan result, c.Parallel)
+	members := []Member{}
+	completed := 0
+	publish := func(complete bool) {
+		sort.Slice(members, func(i, j int) bool {
+			if members[i].Median != members[j].Median {
+				return members[i].Median < members[j].Median
+			}
+			return members[i].ID < members[j].ID
+		})
+		shown := members
+		if !complete {
+			shown = make([]Member, 0, len(retained)+len(members))
+			for _, m := range retained {
+				shown = append(shown, m)
+			}
+			if !c.Full {
+				for _, m := range members {
+					if _, ok := retained[m.ID]; !ok {
+						shown = append(shown, m)
+					}
+				}
+			}
+			sort.Slice(shown, func(i, j int) bool {
+				if shown[i].Median != shown[j].Median {
+					return shown[i].Median < shown[j].Median
+				}
+				return shown[i].ID < shown[j].ID
+			})
+		}
+		s := Snapshot{State: Waiting, Complete: complete}
+		if len(shown) >= c.Minimum {
+			s.State = Ready
+			end := min(len(shown), c.ActiveLimit)
+			s.Active = append([]Member(nil), shown[:end]...)
+			s.Reserve = append([]Member(nil), shown[end:]...)
+		} else if complete {
+			s.State = Degraded
+		}
+		p.publish(s)
+	}
+	publish(false)
+
+	// Probes may complete immediately. Expose the retained set before starting them.
 	var wg sync.WaitGroup
 	for i := 0; i < c.Parallel; i++ {
 		wg.Add(1)
@@ -380,47 +423,6 @@ func (p *Pool) survey(ctx context.Context, c Config, candidates []Candidate, eva
 		}
 	}()
 	go func() { wg.Wait(); close(results) }()
-	members := []Member{}
-	completed := 0
-	publish := func(complete bool) {
-		sort.Slice(members, func(i, j int) bool {
-			if members[i].Median != members[j].Median {
-				return members[i].Median < members[j].Median
-			}
-			return members[i].ID < members[j].ID
-		})
-		shown := members
-		if !complete {
-			shown = make([]Member, 0, len(retained)+len(members))
-			for _, m := range retained {
-				shown = append(shown, m)
-			}
-			if !c.Full {
-				for _, m := range members {
-					if _, ok := retained[m.ID]; !ok {
-						shown = append(shown, m)
-					}
-				}
-			}
-			sort.Slice(shown, func(i, j int) bool {
-				if shown[i].Median != shown[j].Median {
-					return shown[i].Median < shown[j].Median
-				}
-				return shown[i].ID < shown[j].ID
-			})
-		}
-		s := Snapshot{State: Waiting, Complete: complete}
-		if len(shown) >= c.Minimum {
-			s.State = Ready
-			end := min(len(shown), c.ActiveLimit)
-			s.Active = append([]Member(nil), shown[:end]...)
-			s.Reserve = append([]Member(nil), shown[end:]...)
-		} else if complete {
-			s.State = Degraded
-		}
-		p.publish(s)
-	}
-	publish(false)
 	for r := range results {
 		completed++
 		if !c.Full || !r.eligible {
