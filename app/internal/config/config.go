@@ -156,11 +156,20 @@ type Listener struct {
 	TUNRoutes         []string  `json:"tun_routes,omitempty"`
 }
 type Config struct {
-	Sources        []Source        `json:"sources"`
-	HealthProfiles []HealthProfile `json:"health_profiles"`
-	Pools          []Pool          `json:"pools"`
-	Policies       []Policy        `json:"policies"`
-	Listeners      []Listener      `json:"listeners"`
+	SourceRefreshIntervalSeconds int             `json:"source_refresh_interval_seconds,omitempty"`
+	Sources                      []Source        `json:"sources"`
+	HealthProfiles               []HealthProfile `json:"health_profiles"`
+	Pools                        []Pool          `json:"pools"`
+	Policies                     []Policy        `json:"policies"`
+	Listeners                    []Listener      `json:"listeners"`
+}
+
+// SourceRefreshInterval returns the shared source refresh period.
+func (c *Config) SourceRefreshInterval() time.Duration {
+	if c.SourceRefreshIntervalSeconds <= 0 {
+		return 15 * time.Minute
+	}
+	return time.Duration(c.SourceRefreshIntervalSeconds) * time.Second
 }
 
 // Load bounds input, rejects malformed or ambiguous JSON and resolves source paths
@@ -257,6 +266,9 @@ func scan(d *json.Decoder, depth int) error {
 
 func (c *Config) validate() error {
 	invalid := func(section string) error { return fmt.Errorf("invalid %s configuration", section) }
+	if c.SourceRefreshIntervalSeconds < 0 || c.SourceRefreshIntervalSeconds > 86400 {
+		return invalid("source refresh interval")
+	}
 	sources := map[string]bool{}
 	profiles := map[string]bool{}
 	pools := map[string]Pool{}

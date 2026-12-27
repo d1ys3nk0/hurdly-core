@@ -4,7 +4,7 @@
 
 The input must be one JSON object no larger than 1 MiB, with no unknown or duplicate fields and at most 64 nested levels. Relative source paths resolve against the configuration file's directory. Validation does not read those files.
 
-- `sources` have unique names and file paths.
+- `sources` have unique names and file paths. `source_refresh_interval_seconds` sets the shared refresh period from 1 to 86400 seconds; zero or omission defaults to 900 seconds. Refresh requires persistent source state and atomically reconciles all configured sources.
 - `health_profiles` have unique names and positive `rounds` and `successes`, with successes no greater than rounds.
 - `pools` have unique names, one health profile, and a nonempty list of distinct source names. Optional `affinity` is `source-ip`, `username`, `destination`, or `source-ip-destination`.
 - `policies` have unique names. Optional `fallback` is `block` or `direct`; omission defaults to block. `direct` explicitly permits direct egress when eligible proxy selection fails. See [fallback](fallback.md) for restrictions and legacy migration.

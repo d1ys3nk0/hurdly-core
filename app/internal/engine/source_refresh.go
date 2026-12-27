@@ -147,7 +147,7 @@ func (r *PortableRuntime) restorePriorGeneration(ctx context.Context, c *config.
 // runSourceRefresh periodically reconciles configured source inventory. The
 // cache contains validated inventory, not evidence that any route is healthy.
 func (r *PortableRuntime) runSourceRefresh(ctx context.Context) {
-	ticker := time.NewTicker(15 * time.Minute)
+	ticker := time.NewTicker(r.config.SourceRefreshInterval())
 	defer ticker.Stop()
 	for {
 		select {
@@ -160,7 +160,7 @@ func (r *PortableRuntime) runSourceRefresh(ctx context.Context) {
 }
 
 // RefreshSources fetches and freshly qualifies a replacement before publishing it.
-func (r *PortableRuntime) RefreshSources(ctx context.Context) error {
+func (r *PortableRuntime) RefreshSources(ctx context.Context) (result error) {
 	r.mu.Lock()
 	if r.closing || r.statePath == "" {
 		r.mu.Unlock()
@@ -171,6 +171,13 @@ func (r *PortableRuntime) RefreshSources(ctx context.Context) error {
 	stop := context.AfterFunc(r.runtimeCtx, cancel)
 	r.mu.Unlock()
 	defer func() { stop(); cancel(); r.controls.Done() }()
+	defer func() {
+		if result != nil && operation.Err() == nil {
+			r.mu.Lock()
+			r.sourceFailures = len(r.config.Sources)
+			r.mu.Unlock()
+		}
+	}()
 	r.generationMu.Lock()
 	defer r.generationMu.Unlock()
 	if operation.Err() != nil {

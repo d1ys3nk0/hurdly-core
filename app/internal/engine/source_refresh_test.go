@@ -173,7 +173,7 @@ func TestRefreshSourcesReplacesOnlyQualifiedMembership(t *testing.T) {
 	}
 	addr := listener.Addr().String()
 	listener.Close()
-	cfg := &config.Config{Sources: []config.Source{{Name: "s", Path: path}}, HealthProfiles: []config.HealthProfile{{Name: "h", Rounds: 1, Successes: 1, Targets: []config.HealthTarget{{URL: "http://example.test/", Bytes: 1}}}}, Pools: []config.Pool{{Name: "p", Sources: []string{"s"}, HealthProfile: "h", Strategy: "manual"}}, Policies: []config.Policy{{Name: "r"}}, Listeners: []config.Listener{{Name: "l", Type: "http", Listen: addr, Pool: "p", Policy: "r", AllowedSources: []string{"127.0.0.0/8"}}}}
+	cfg := &config.Config{SourceRefreshIntervalSeconds: 1, Sources: []config.Source{{Name: "s", Path: path}}, HealthProfiles: []config.HealthProfile{{Name: "h", Rounds: 1, Successes: 1, Targets: []config.HealthTarget{{URL: "http://example.test/", Bytes: 1}}}}, Pools: []config.Pool{{Name: "p", Sources: []string{"s"}, HealthProfile: "h", Strategy: "manual"}}, Policies: []config.Policy{{Name: "r"}}, Listeners: []config.Listener{{Name: "l", Type: "http", Listen: addr, Pool: "p", Policy: "r", AllowedSources: []string{"127.0.0.0/8"}}}}
 	rt, err := StartPortableRuntime(context.Background(), cfg, PortableOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -209,8 +209,12 @@ func TestRefreshSourcesReplacesOnlyQualifiedMembership(t *testing.T) {
 	if err := os.WriteFile(path, []byte("not a supported source"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := rt.RefreshSources(context.Background()); err == nil {
-		t.Fatal("invalid source accepted")
+	deadline = time.Now().Add(5 * time.Second)
+	for rt.SourceFailures() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if rt.SourceFailures() == 0 {
+		t.Fatal("scheduled failed refresh not reported")
 	}
 	if !rt.SourceLastSuccess().Equal(initial) {
 		t.Fatal("failed refresh changed source success time")
@@ -234,6 +238,9 @@ func TestRefreshSourcesReplacesOnlyQualifiedMembership(t *testing.T) {
 	}
 	if err := rt.RefreshSources(context.Background()); err != nil {
 		t.Fatal(err)
+	}
+	if rt.SourceFailures() != 0 {
+		t.Fatal("successful refresh did not clear failure")
 	}
 	if !rt.SourceLastSuccess().After(initial) {
 		t.Fatal("successful refresh did not advance timestamp")

@@ -245,3 +245,31 @@ func TestFallbackMigration(t *testing.T) {
 		})
 	}
 }
+
+func TestSourceRefreshIntervalConfiguration(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "..", "examples", "gateway.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		field string
+		want  time.Duration
+		valid bool
+	}{
+		{"", 15 * time.Minute, true}, {`"source_refresh_interval_seconds":30,`, 30 * time.Second, true},
+		{`"source_refresh_interval_seconds":-1,`, 0, false}, {`"source_refresh_interval_seconds":86401,`, 0, false},
+	} {
+		path := filepath.Join(t.TempDir(), "config.json")
+		content := strings.Replace(string(data), "{", "{"+tc.field, 1)
+		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		c, err := config.Load(path)
+		if (err == nil) != tc.valid {
+			t.Fatalf("field %s: %v", tc.field, err)
+		}
+		if err == nil && c.SourceRefreshInterval() != tc.want {
+			t.Fatalf("field %s: interval %v", tc.field, c.SourceRefreshInterval())
+		}
+	}
+}
