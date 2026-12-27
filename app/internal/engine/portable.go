@@ -53,20 +53,13 @@ func (d *portableDispatcher) ListenPacket(context.Context, M.Socksaddr) (net.Pac
 }
 func (d *portableDispatcher) NewConnection(ctx context.Context, conn net.Conn, m adapter.InboundContext, close N.CloseHandlerFunc) {
 	close = d.trackFlow(ctx, close, false)
-	prefixes := d.sources[m.Inbound]
-	if len(prefixes) > 0 {
-		allowed := false
-		for _, prefix := range prefixes {
-			if prefix.Contains(m.Source.Addr.Unmap()) {
-				allowed = true
-				break
-			}
-		}
-		if !allowed {
-			d.block("source_denied")
-			_ = N.CloseOnHandshakeFailure(conn, close, errors.New("source denied"))
-			return
-		}
+	if peer, ok := ctx.Value(httpPeerSourceKey{}).(M.Socksaddr); ok {
+		m.Source = peer
+	}
+	if !sourcePermitted(d.sources[m.Inbound], m.Source.Addr) {
+		d.block("source_denied")
+		_ = N.CloseOnHandshakeFailure(conn, close, errors.New("source denied"))
+		return
 	}
 
 	decision := d.router.Decide(m.Inbound, m.Destination.AddrString())
@@ -212,14 +205,18 @@ type blockedCounters struct {
 }
 
 func (d *portableDispatcher) block(reason string) {
-	if d.blocked == nil {
+	d.blocked.record(reason)
+}
+
+func (b *blockedCounters) record(reason string) {
+	if b == nil {
 		return
 	}
-	d.blocked.mu.Lock()
-	defer d.blocked.mu.Unlock()
-	d.blocked.values[reason]++
-	if d.blocked.onChange != nil {
-		d.blocked.onChange()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.values[reason]++
+	if b.onChange != nil {
+		b.onChange()
 	}
 }
 func (d *portableDispatcher) directFallback(v routing.Decision) bool {
@@ -332,17 +329,14 @@ func (d *portableDispatcher) NewPacketConnection(ctx context.Context, conn N.Pac
 		_ = N.CloseOnHandshakeFailure(conn, close, errors.New("UDP disabled"))
 		return
 	}
-	for _, prefix := range d.sources[m.Inbound] {
-		if prefix.Contains(m.Source.Addr.Unmap()) {
-			goto allowed
-		}
+	if peer, ok := ctx.Value(httpPeerSourceKey{}).(M.Socksaddr); ok {
+		m.Source = peer
 	}
-	if len(d.sources[m.Inbound]) > 0 {
+	if !sourcePermitted(d.sources[m.Inbound], m.Source.Addr) {
 		d.block("source_denied")
 		_ = N.CloseOnHandshakeFailure(conn, close, errors.New("source denied"))
 		return
 	}
-allowed:
 	decision := d.router.Decide(m.Inbound, m.Destination.AddrString())
 	conn = &destinationPacketConn{PacketConn: conn, destination: m.Destination}
 	if decision.Action == "proxy" {
@@ -650,6 +644,7 @@ func startPortable(ctx context.Context, c *config.Config, poolExits map[string]j
 		return &portableDispatcher{Adapter: outbound.NewAdapter("hurdly-dispatch", tag, []string{N.NetworkTCP, N.NetworkUDP}, nil), router: decider, selectors: selectors, onSelected: options.OnSelected, out: service.FromContext[adapter.OutboundManager](ctx), connections: service.FromContext[adapter.ConnectionManager](ctx), pools: poolTags, sources: sources, inboundPools: inboundPools, udpEnabled: udpEnabled, fallbackAllowed: fallbackAllowed, blocked: options.blocked, fallbackFlows: options.fallbackFlows, flows: options.flows}, nil
 	})
 	inboundRegistry := include.InboundRegistry()
+	registerPortableHTTPInbound(inboundRegistry, sources, options.blocked)
 	registerSOCKSUDPRelayInbound(inboundRegistry)
 	ctx = box.Context(service.ExtendContext(ctx), inboundRegistry, registry, include.EndpointRegistry(), include.DNSTransportRegistry(), include.ServiceRegistry(), include.CertificateProviderRegistry())
 	opts, err := singjson.UnmarshalExtendedContext[option.Options](ctx, data)
