@@ -1,0 +1,7 @@
+# Portable policy export
+
+Build `go build -tags with_quic,with_utls ./cmd/hurdly-policy` from `app/`, then run `hurdly-policy CONFIG`. The command validates portable configuration and prints a version 1 JSON snapshot. Invalid, ambiguous and raw sing-box configurations are rejected. The output includes routing policies and ordered criteria, pool selection settings and listener associations with effective fallback. It excludes source paths, subscription content, credentials, health targets and rule labels. Policy, pool and listener names and routing criteria remain visible; treat the output as potentially sensitive.
+
+The `digest` is `sha256:` followed by the lowercase SHA-256 of the compact JSON encoding of the `policy` object exactly as emitted. Arrays preserve input order, domains are lowercased with a trailing dot removed, and omitted default routing and fallback become `proxy` and `block`. A digest identifies this snapshot; it does not authenticate it.
+
+`scope` is `portable_config` and `runtime_synchronized` is always false. This is a static file snapshot, not evidence of the active Core policy. It excludes runtime overrides, generation, endpoint inventory, health state and infrastructure permissions. It cannot authorize OS protection activation or prove that two layers have synchronized. Consumers must fail closed until an independently authenticated, atomic active-policy protocol is established; reject unknown schema versions and unsupported criteria. Do not derive broad IP permissions from domain rules.
