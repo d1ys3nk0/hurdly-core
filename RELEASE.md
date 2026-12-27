@@ -29,7 +29,7 @@ work=$(mktemp -d)
 python3 -B -m unittest scripts/test_release.py
 python3 scripts/release.py v0.0.0 "$work/assets" --image-context "$work/image"
 (cd "$work/assets" && shasum -a 256 -c SHA256SUMS)
-docker buildx build --platform linux/arm64,linux/amd64 --provenance=false \
+docker buildx build --target release --platform linux/arm64,linux/amd64 --provenance=false \
   --output "type=oci,dest=$work/image.tar" "$work/image"
 ```
 
