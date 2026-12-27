@@ -18,6 +18,7 @@ class ReleaseTest(unittest.TestCase):
             (root / "app/examples").mkdir()
             (root / "app/examples/docker-gateway.json").write_text("{}")
             (root / "LICENSE").write_text("fixture license")
+            (root / "app/Dockerfile").write_text("canonical fixture Dockerfile")
             (root / "app/go.mod").write_text("module example.org/hurdly\n\ngo 1.26\n")
             main = cmd / "main.go"
             main.write_text('package main\nimport "fmt"\nvar version="dev"\nfunc main(){fmt.Println(version)}')
@@ -32,8 +33,8 @@ class ReleaseTest(unittest.TestCase):
                 with tarfile.open(out / f"hurdly-v1.2.3-linux-{arch}.tar.gz") as archive:
                     self.assertEqual(archive.extractfile("hurdly").read(),
                                      (root / "image" / arch / "hurdly").read_bytes())
-            self.assertEqual((root / "image/gateway.json").read_text(), "{}")
-            self.assertIn("golang:1.26.0 AS certs", (root / "image/Dockerfile").read_text())
+            self.assertEqual((root / "image/examples/docker-gateway.json").read_text(), "{}")
+            self.assertEqual("canonical fixture Dockerfile", (root / "image/Dockerfile").read_text())
             lines = (out / "SHA256SUMS").read_text().splitlines()
             self.assertEqual(len(lines), 6)
             for line in lines:

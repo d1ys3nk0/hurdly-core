@@ -68,17 +68,9 @@ def image_context(source, work, dest):
     dest.mkdir()
     for arch in ("amd64", "arm64"):
         shutil.copytree(work / f"linux-{arch}", dest / arch)
-    shutil.copy(source / "app/examples/docker-gateway.json", dest / "gateway.json")
-    (dest / "Dockerfile").write_text("""FROM --platform=$BUILDPLATFORM golang:1.26.0 AS certs
-FROM scratch
-ARG TARGETARCH
-COPY --from=certs /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
-COPY ${TARGETARCH}/ /
-COPY gateway.json /etc/hurdly/gateway.json
-USER 65532:65532
-ENTRYPOINT ["/hurdly"]
-CMD ["run", "/etc/hurdly/gateway.json"]
-""")
+    (dest / "examples").mkdir()
+    shutil.copy(source / "app/examples/docker-gateway.json", dest / "examples/docker-gateway.json")
+    shutil.copy(source / "app/Dockerfile", dest / "Dockerfile")
 
 
 def build(version, out, work, image):

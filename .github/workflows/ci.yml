@@ -25,7 +25,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: '1.26.0'
+          go-version: '1.26.12'
           cache-dependency-path: app/go.sum
       - name: Install Task
         run: go install github.com/go-task/task/v3/cmd/task@v3.55.0
@@ -70,7 +70,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: '1.26.0'
+          go-version: '1.26.12'
           cache-dependency-path: app/go.sum
       - name: Record toolchain
         run: go version
@@ -93,7 +93,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: '1.26.0'
+          go-version: '1.26.12'
           cache-dependency-path: app/go.sum
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Build and verify release archives
@@ -108,7 +108,7 @@ jobs:
           test "$(cat image/amd64/REVISION)" = "$GITHUB_SHA"
       - name: Package the same Linux binaries in an OCI image
         run: |
-          docker buildx build --platform linux/amd64,linux/arm64 --provenance=false \
+          docker buildx build --target release --platform linux/amd64,linux/arm64 --provenance=false \
             --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \
             --label "org.opencontainers.image.version=$VERSION" \
