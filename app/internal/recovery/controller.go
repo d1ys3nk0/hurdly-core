@@ -112,14 +112,18 @@ func recheck(ctx context.Context, p *pool.Pool, cfg pool.Config, bound []candida
 			err error
 		}
 		refDone := make(chan refResult, 1)
-		go func() {
-			d, e := new(health.Monitor).Evaluate(confirmCtx, ref.Route, cfg.Profile, 0)
-			refDone <- refResult{d, e}
-		}()
+		if !cfg.Profile.DirectReference {
+			go func() {
+				d, e := new(health.Monitor).Evaluate(confirmCtx, ref.Route, cfg.Profile, 0)
+				refDone <- refResult{d, e}
+			}()
+		}
 		type candidateConfirmation struct {
-			id  string
-			d   health.Decision
-			err error
+			id     string
+			d      health.Decision
+			err    error
+			ref    health.Decision
+			refErr error
 		}
 		jobs := make(chan candidateroute.Candidate)
 		results := make(chan candidateConfirmation, len(bound))
@@ -130,8 +134,21 @@ func recheck(ctx context.Context, p *pool.Pool, cfg pool.Config, bound []candida
 			go func() {
 				defer wg.Done()
 				for c := range jobs {
+					var pair chan refResult
+					if cfg.Profile.DirectReference && active[c.ID()] {
+						pair = make(chan refResult, 1)
+						go func() {
+							d, e := new(health.Monitor).Evaluate(confirmCtx, ref.Route, cfg.Profile, 0)
+							pair <- refResult{d, e}
+						}()
+					}
 					d, e := c.Evaluate(confirmCtx, cfg.Profile, monitor)
-					results <- candidateConfirmation{c.ID(), d, e}
+					v := candidateConfirmation{id: c.ID(), d: d, err: e}
+					if pair != nil {
+						rr := <-pair
+						v.ref, v.refErr = rr.d, rr.err
+					}
+					results <- v
 				}
 			}()
 		}
@@ -150,11 +167,19 @@ func recheck(ctx context.Context, p *pool.Pool, cfg pool.Config, bound []candida
 		}()
 		wg.Wait()
 		close(results)
-		rr := <-refDone
+		var rr refResult
+		if !cfg.Profile.DirectReference {
+			rr = <-refDone
+		}
 		confirmed := make(map[string]health.Decision)
+		directConfirmed := 0
 		for v := range results {
 			if v.err == nil && active[v.id] {
 				confirmed[v.id] = v.d
+				if cfg.Profile.DirectReference && v.refErr == nil && v.ref.Eligible && !v.d.Eligible {
+					directConfirmed++
+					rr = refResult{d: v.ref}
+				}
 			}
 		}
 		phaseErr := confirmCtx.Err()
@@ -164,7 +189,12 @@ func recheck(ctx context.Context, p *pool.Pool, cfg pool.Config, bound []candida
 			confirmationErr = phaseErr
 			result.Complete = false
 		}
-		if rr.err == nil {
+		if cfg.Profile.DirectReference {
+			if directConfirmed == len(active) && len(active) > 0 {
+				result.Reference = &rr.d
+				result.AllFailed = true
+			}
+		} else if rr.err == nil {
 			result.Reference = &rr.d
 			result.AllFailed = len(confirmed) == len(active) && confirmedByReference(confirmed, rr.d, cfg.Profile)
 		}

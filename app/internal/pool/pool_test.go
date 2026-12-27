@@ -433,3 +433,24 @@ func TestRecentCandidateMeasurementsUpdateMedian(t *testing.T) {
 		t.Fatalf("got median %v", got)
 	}
 }
+
+func TestRecoveryProgressLiveness(t *testing.T) {
+	p := new(Pool)
+	if !p.RecoveryLive(time.Second) {
+		t.Fatal("unstarted recovery must not block startup")
+	}
+	p.RecoveryStarted()
+	if !p.RecoveryLive(time.Second) {
+		t.Fatal("active recovery should be live")
+	}
+	p.mu.Lock()
+	p.recoveryStarted = time.Now().Add(-2 * time.Second)
+	p.mu.Unlock()
+	if p.RecoveryLive(time.Second) {
+		t.Fatal("stalled recovery remained live")
+	}
+	p.RecoveryCompleted()
+	if !p.RecoveryLive(time.Second) {
+		t.Fatal("completed recovery should be live")
+	}
+}
