@@ -63,7 +63,7 @@ func New(c *config.Config) (*Router, error) {
 		if !valid(fallback) {
 			return nil, fmt.Errorf("invalid default action")
 		}
-		compiled := policy{fallback: fallback, allowDirectFallback: !p.KillSwitchEnabled() && p.Fallback == "direct"}
+		compiled := policy{fallback: fallback, allowDirectFallback: p.Fallback == "direct" && (p.KillSwitch == nil || !*p.KillSwitch)}
 		for i, r := range p.Rules {
 			count := 0
 			for _, value := range []string{r.Domain, r.DomainSuffix, r.IP, r.CIDR} {

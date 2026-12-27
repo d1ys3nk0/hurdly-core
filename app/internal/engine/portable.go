@@ -267,7 +267,7 @@ func (d *portableDispatcher) registerFallback(decision routing.Decision, shutdow
 
 // AllowsDirectFallback is the common policy and pool restriction used by dispatch and status.
 func AllowsDirectFallback(policy config.Policy, pool config.Pool) bool {
-	return !policy.KillSwitchEnabled() && policy.Fallback == "direct" && poolAllowsDirectFallback(pool)
+	return policy.Fallback == "direct" && (policy.KillSwitch == nil || !*policy.KillSwitch) && poolAllowsDirectFallback(pool)
 }
 
 func poolAllowsDirectFallback(pool config.Pool) bool {
@@ -403,7 +403,7 @@ func ValidatePortable(c *config.Config) error {
 		return err
 	}
 	for _, p := range c.Policies {
-		if p.Fallback != "" && p.Fallback != "block" && p.Fallback != "direct" || p.Fallback == "direct" && p.KillSwitchEnabled() {
+		if p.Fallback != "" && p.Fallback != "block" && p.Fallback != "direct" || p.Fallback == "direct" && p.KillSwitch != nil && *p.KillSwitch {
 			return errors.New("invalid fallback policy")
 		}
 	}

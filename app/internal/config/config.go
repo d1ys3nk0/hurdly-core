@@ -336,7 +336,7 @@ func (c *Config) validate() error {
 		if p.Fallback != "" && p.Fallback != "block" && p.Fallback != "direct" {
 			return fmt.Errorf("policies[%d]: invalid fallback or direct fallback with kill switch enabled", i)
 		}
-		if p.Fallback == "direct" && p.KillSwitchEnabled() {
+		if p.Fallback == "direct" && p.KillSwitch != nil && *p.KillSwitch {
 			return fmt.Errorf("policies[%d]: invalid fallback or direct fallback with kill switch enabled", i)
 		}
 		if p.DefaultAction != "" && !validAction(p.DefaultAction) {

@@ -45,12 +45,12 @@ func TestProxyDecisionCarriesExplicitFallbackAcrossReload(t *testing.T) {
 	if d := r.Decide("in", "example.test"); !d.AllowDirectFallback {
 		t.Fatal("explicit fallback missing from proxy decision")
 	}
-	c.Policies[0].KillSwitch = nil
+	c.Policies[0].Fallback = "block"
 	r, err = routing.New(c)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if d := r.Decide("in", "example.test"); d.AllowDirectFallback {
-		t.Fatal("enabled kill switch allowed fallback")
+		t.Fatal("block fallback allowed direct routing")
 	}
 }

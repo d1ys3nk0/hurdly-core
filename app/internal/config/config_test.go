@@ -2,6 +2,7 @@ package config_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -41,7 +42,7 @@ func TestInvalidConfiguration(t *testing.T) {
 		"threshold":       strings.Replace(base, `"successes":2`, `"successes":4`, 1),
 		"listener":        strings.Replace(base, `"listeners":[`, `"listeners":[{"name":"other","type":"http","listen":"127.0.0.1:1080","pool":"p","policy":"r"},`, 1),
 		"username":        strings.Replace(base, `"health_profile":"h"`, `"health_profile":"h","affinity":"username"`, 1),
-		"fallback":        strings.Replace(base, `"name":"r"`, `"name":"r","fallback":"direct"`, 1),
+		"fallback":        strings.Replace(base, `"name":"r"`, `"name":"r","fallback":"unknown"`, 1),
 		"udp":             strings.Replace(base, `"type":"socks5"`, `"type":"http","udp":true`, 1),
 		"strategy":        strings.Replace(base, `"health_profile":"h"`, `"health_profile":"h","strategy":"unknown"`, 1),
 		"unknown":         strings.Replace(base, `"name":"r"`, `"name":"r","secret":"do-not-leak"`, 1),
@@ -216,5 +217,29 @@ func TestResilientGatewayLimits(t *testing.T) {
 		if _, err := config.Load(bad); err == nil || !strings.Contains(err.Error(), "survey limits") {
 			t.Errorf("expected invalid survey limits, got %v", err)
 		}
+	}
+}
+
+func TestFallbackMigration(t *testing.T) {
+	base := `{"sources":[{"name":"s","path":"nodes"}],"health_profiles":[{"name":"h","rounds":1,"successes":1}],"pools":[{"name":"p","sources":["s"],"health_profile":"h"}],"policies":[{"name":"r"%s}],"listeners":[{"name":"l","type":"http","listen":"127.0.0.1:8080","pool":"p","policy":"r","allowed_sources":["127.0.0.0/8"]}]}`
+	for _, tc := range []struct {
+		name, fields string
+		valid        bool
+	}{
+		{"default", "", true}, {"direct", `,"fallback":"direct"`, true},
+		{"legacy true", `,"kill_switch":true`, true}, {"legacy false", `,"kill_switch":false`, true},
+		{"legacy direct", `,"kill_switch":false,"fallback":"direct"`, true},
+		{"conflict", `,"kill_switch":true,"fallback":"direct"`, false}, {"unknown", `,"fallback":"unknown"`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.json")
+			if err := os.WriteFile(path, []byte(fmt.Sprintf(base, tc.fields)), 0600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := config.Load(path)
+			if (err == nil) != tc.valid {
+				t.Fatalf("valid=%v, error=%v", tc.valid, err)
+			}
+		})
 	}
 }
