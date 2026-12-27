@@ -86,13 +86,9 @@ func (m *managedRuntime) Snapshot(context.Context) (management.Snapshot, error) 
 		if err != nil {
 			return s, err
 		}
-		s.Pools = append(s.Pools, management.Pool{Name: p.Name, Ready: state.State == pool.Ready, Selected: m.runtime.ManualPin(p.Name)})
-		for _, v := range state.Active {
-			s.Servers = append(s.Servers, management.Server{Name: v.ID, Pool: p.Name, Available: true})
-		}
-		for _, v := range state.Reserve {
-			s.Servers = append(s.Servers, management.Server{Name: v.ID, Pool: p.Name, Available: false})
-		}
+		poolStatus, servers := poolDiagnostics(p.Name, m.runtime.ManualPin(p.Name), state, m.runtime.BlockedUDP(p.Name))
+		s.Pools = append(s.Pools, poolStatus)
+		s.Servers = append(s.Servers, servers...)
 	}
 	return s, nil
 }
@@ -119,12 +115,13 @@ func (m *managedRuntime) Metrics(context.Context) (any, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	type poolMetrics struct {
-		Index           int      `json:"index"`
-		Ready           bool     `json:"ready"`
-		Active          int      `json:"active"`
-		Reserve         int      `json:"reserve"`
-		ProbeAgeSeconds *float64 `json:"probe_age_seconds"`
-		ProbeFailures   uint64   `json:"probe_failures_total"`
+		Index           int        `json:"index"`
+		Ready           bool       `json:"ready"`
+		Active          int        `json:"active"`
+		Reserve         int        `json:"reserve"`
+		ProbeAgeSeconds *float64   `json:"probe_age_seconds"`
+		ProbeFailures   uint64     `json:"probe_failures_total"`
+		UDP             udpMetrics `json:"udp"`
 	}
 	type inboundMetrics struct {
 		Index             int    `json:"index"`
@@ -204,7 +201,7 @@ func (m *managedRuntime) Metrics(context.Context) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		pm := poolMetrics{Index: i, Ready: state.State == pool.Ready, Active: len(state.Active), Reserve: len(state.Reserve), ProbeFailures: state.ProbeFailures}
+		pm := poolMetrics{Index: i, Ready: state.State == pool.Ready, Active: len(state.Active), Reserve: len(state.Reserve), ProbeFailures: state.ProbeFailures, UDP: summarizeUDP(state, m.runtime.BlockedUDP(p.Name))}
 		if !state.ProbeCompleted.IsZero() {
 			age := time.Since(state.ProbeCompleted).Seconds()
 			if age < 0 {
@@ -366,6 +363,13 @@ func (m *managedRuntime) withScrape(next http.Handler, token string) http.Handle
 		fmt.Fprintln(&body, "# TYPE hurdly_pool_selection_available gauge")
 		fmt.Fprintln(&body, "# TYPE hurdly_pool_selection_switches_total counter")
 		fmt.Fprintln(&body, "# TYPE hurdly_pool_active gauge")
+		fmt.Fprintln(&body, "# TYPE hurdly_pool_udp_active gauge")
+		fmt.Fprintln(&body, "# TYPE hurdly_pool_udp_blocked_total counter")
+		fmt.Fprintln(&body, "# TYPE hurdly_pool_udp_last_success_timestamp_seconds gauge")
+		fmt.Fprintln(&body, "# TYPE hurdly_pool_udp_latency_seconds gauge")
+		fmt.Fprintln(&body, "# TYPE hurdly_pool_udp_servers gauge")
+		fmt.Fprintln(&body, "# TYPE hurdly_pool_udp_exclusions gauge")
+		fmt.Fprintln(&body, "# TYPE hurdly_pool_udp_providers gauge")
 		fmt.Fprintln(&reserve, "# TYPE hurdly_pool_reserve gauge")
 		for i, p := range pools {
 			// A configured pool awaiting its first inventory has no admitted members.
@@ -380,6 +384,9 @@ func (m *managedRuntime) withScrape(next http.Handler, token string) http.Handle
 			fmt.Fprintf(&body, "hurdly_pool_selection_switches_total{pool=\"%d\"} %d\n", i, switches)
 			fmt.Fprintf(&reserve, "hurdly_pool_reserve{pool=\"%d\"} %d\n", i, len(state.Reserve))
 			fmt.Fprintf(&body, "hurdly_pool_active{pool=\"%d\"} %d\n", i, len(state.Active))
+			if i < 4096 {
+				writeUDPMetrics(&body, i, summarizeUDP(state, m.runtime.BlockedUDP(p.Name)))
+			}
 		}
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 		io.WriteString(w, body.String())

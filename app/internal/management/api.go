@@ -22,14 +22,37 @@ import (
 var ErrUnavailable = errors.New("operation unavailable")
 
 type Pool struct {
-	Name     string `json:"name"`
-	Ready    bool   `json:"ready"`
-	Selected string `json:"selected,omitempty"`
+	Name           string        `json:"name"`
+	Ready          bool          `json:"ready"`
+	Selected       string        `json:"selected,omitempty"`
+	UDPActive      int           `json:"udp_active"`
+	UDPBlocked     uint64        `json:"udp_blocked_total"`
+	UDPLastSuccess *time.Time    `json:"udp_last_success,omitempty"`
+	UDPProviders   []UDPProvider `json:"udp_providers,omitempty"`
 }
 type Server struct {
-	Name      string `json:"name"`
-	Pool      string `json:"pool"`
-	Available bool   `json:"available"`
+	Name         string     `json:"name"`
+	Pool         string     `json:"pool"`
+	Available    bool       `json:"available"`
+	TCPAvailable bool       `json:"tcp_available"`
+	UDPAvailable bool       `json:"udp_available"`
+	UDP          *UDPStatus `json:"udp,omitempty"`
+}
+type UDPStatus struct {
+	Method         string     `json:"method"`
+	State          string     `json:"state"`
+	Reason         string     `json:"reason,omitempty"`
+	Failures       int        `json:"failures"`
+	Successes      int        `json:"successes"`
+	Attempts       int        `json:"attempts"`
+	LatencySeconds *float64   `json:"latency_seconds,omitempty"`
+	LastSuccess    *time.Time `json:"last_success,omitempty"`
+	Expires        *time.Time `json:"expires,omitempty"`
+}
+type UDPProvider struct {
+	ID     string `json:"id"`
+	Method string `json:"method"`
+	State  string `json:"state"`
 }
 type Policy struct {
 	Name          string `json:"name"`
