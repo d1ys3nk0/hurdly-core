@@ -3,6 +3,7 @@ package source_test
 import (
 	"context"
 	"crypto/x509"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -199,5 +200,16 @@ func TestTolerantImportSkipsDuplicateKeysOnlyInAffectedOutbound(t *testing.T) {
 	got, err := source.Import(context.Background(), []source.Input{{Name: "test", Data: []byte(data), SkipInvalid: true}}, source.Options{Report: func(r source.Report) { report = r }})
 	if err != nil || len(got) != 1 || report.Malformed != 1 {
 		t.Fatalf("got %d candidates, report %+v, error %v", len(got), report, err)
+	}
+}
+
+func TestImportRejectsDoubleEncodedSubscription(t *testing.T) {
+	encoded := base64.StdEncoding.EncodeToString([]byte("socks://example.invalid:1080"))
+	double := base64.StdEncoding.EncodeToString([]byte(encoded))
+	for _, tolerant := range []bool{false, true} {
+		got, err := source.Import(context.Background(), []source.Input{{Name: "test", Data: []byte(double), SkipInvalid: tolerant}}, source.Options{})
+		if err == nil || len(got) != 0 {
+			t.Fatalf("double encoded source accepted with skip_invalid=%v", tolerant)
+		}
 	}
 }

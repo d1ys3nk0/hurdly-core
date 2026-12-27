@@ -304,20 +304,6 @@ func parse(data []byte) ([]node, error) {
 	if s == "" {
 		return nil, invalid
 	}
-	if !strings.Contains(s, "://") && !strings.HasPrefix(s, "{") {
-		var b []byte
-		var e error
-		for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
-			b, e = enc.DecodeString(s)
-			if e == nil {
-				break
-			}
-		}
-		if e != nil || len(b) > maxBytes {
-			return nil, invalid
-		}
-		s = strings.TrimSpace(string(b))
-	}
 	if strings.HasPrefix(s, "{") {
 		return parseJSON([]byte(s))
 	}
