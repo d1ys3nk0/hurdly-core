@@ -220,3 +220,87 @@ func TestAutoUDPProbesNeverUseDirectFallback(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+// TestAutoUDPTUN runs only in a disposable network namespace with NET_ADMIN.
+func TestAutoUDPTUN(t *testing.T) {
+	if os.Getenv("HURDLY_AUTO_UDP_TUN") != "1" {
+		t.Skip("isolated TUN namespace only")
+	}
+	if _, err := os.Stat("/.dockerenv"); err != nil {
+		t.Fatal("container required")
+	}
+	for _, protocol := range []string{"vless", "hysteria2"} {
+		t.Run(protocol, func(t *testing.T) {
+			stun, _ := udpAutoOrigin(t, "stun")
+			dns, _ := udpAutoOrigin(t, "dns")
+			echo, echoCount := udpAutoOrigin(t, "echo")
+			_, echoPort, err := net.SplitHostPort(echo)
+			if err != nil {
+				t.Fatal(err)
+			}
+			httpServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok")) }))
+			defer httpServer.Close()
+			port := udpAutoPort(t, "tcp")
+			var inbound, link string
+			if protocol == "vless" {
+				inbound = fmt.Sprintf(`{"type":"vless","listen":"127.0.0.1","listen_port":%d,"users":[{"uuid":"11111111-1111-1111-1111-111111111111"}]}`, port)
+				link = fmt.Sprintf("vless://11111111-1111-1111-1111-111111111111@127.0.0.1:%d", port)
+			} else {
+				port = udpAutoPort(t, "udp")
+				cert, key := udpAutoCertificate(t)
+				inbound = fmt.Sprintf(`{"type":"hysteria2","listen":"127.0.0.1","listen_port":%d,"users":[{"password":"test-password"}],"tls":{"enabled":true,"certificate_path":%q,"key_path":%q}}`, port, cert, key)
+				link = fmt.Sprintf("hysteria2://test-password@127.0.0.1:%d?sni=localhost&insecure=1", port)
+			}
+			serverJSON := `{"log":{"disabled":true},"inbounds":[` + inbound + `],"outbounds":[{"type":"direct","tag":"direct"}],"route":{"rules":[{"ip_cidr":"198.18.0.8/32","action":"route","outbound":"direct","override_address":"127.0.0.1"}]}}`
+			upstream, err := engine.Start(context.Background(), []byte(serverJSON))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer upstream.Close()
+			path := filepath.Join(t.TempDir(), "subscription")
+			if err := os.WriteFile(path, []byte(link), 0600); err != nil {
+				t.Fatal(err)
+			}
+			cfg := &config.Config{
+				Sources:        []config.Source{{Name: "s", Path: path}},
+				HealthProfiles: []config.HealthProfile{{Name: "h", Rounds: 1, Successes: 1, Targets: []config.HealthTarget{{URL: httpServer.URL, Bytes: 2}}, UDP: &config.HealthUDPProbe{Mode: "auto", Providers: []config.HealthUDPProvider{{ID: "stun", Method: "stun", Address: stun}, {ID: "dns", Method: "dns", Address: dns}}, TimeoutMS: 500, Rounds: 2, Successes: 2}}},
+				Pools:          []config.Pool{{Name: "p", Sources: []string{"s"}, HealthProfile: "h"}},
+				Policies:       []config.Policy{{Name: "r"}},
+				Listeners:      []config.Listener{{Name: "tun", Type: "tun", Pool: "p", Policy: "r", UDP: true, TUNAddress: []string{"172.30.0.1/30"}, TUNRoutes: []string{"198.18.0.8/32"}}},
+			}
+			runtime, err := engine.StartPortableRuntime(context.Background(), cfg, engine.PortableOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer runtime.Close()
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				snapshot, err := runtime.Snapshot("p")
+				if err == nil && len(snapshot.UDPActive) == 1 {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("UDP qualification: %+v %v", snapshot, err)
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			target := net.JoinHostPort("198.18.0.8", echoPort)
+			conn, err := net.DialTimeout("udp4", target, time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			if err := conn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := conn.Write([]byte("hurdly-tun")); err != nil {
+				t.Fatal(err)
+			}
+			reply := make([]byte, 32)
+			n, err := conn.Read(reply)
+			if err != nil || string(reply[:n]) != "hurdly-tun" || echoCount.Load() != 1 {
+				t.Fatalf("TUN UDP reply=%q count=%d err=%v", reply[:n], echoCount.Load(), err)
+			}
+		})
+	}
+}
