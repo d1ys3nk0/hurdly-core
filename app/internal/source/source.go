@@ -24,9 +24,10 @@ import (
 
 // Input contains either a subscription URL or inline data. Names identify membership.
 type Input struct {
-	Name, URL   string
-	Data        []byte
-	SkipInvalid bool `json:",omitempty"`
+	Name, URL         string
+	Data              []byte
+	SkipInvalid       bool `json:",omitempty"`
+	AllowInsecureHTTP bool `json:",omitempty"`
 }
 type Membership struct{ Source, Label string }
 
@@ -95,7 +96,7 @@ func Import(ctx context.Context, inputs []Input, opts Options) ([]Candidate, err
 				return
 			}
 			if in.URL != "" {
-				data[i], errs[i] = fetch(ctx, in.URL, opts.Roots)
+				data[i], errs[i] = fetch(ctx, in.URL, opts.Roots, in.AllowInsecureHTTP)
 			} else {
 				data[i] = in.Data
 				if len(in.Data) > maxBytes {
@@ -148,9 +149,9 @@ func Import(ctx context.Context, inputs []Input, opts Options) ([]Candidate, err
 	}
 	return result, nil
 }
-func fetch(ctx context.Context, raw string, roots *x509.CertPool) ([]byte, error) {
+func fetch(ctx context.Context, raw string, roots *x509.CertPool, allowHTTP bool) ([]byte, error) {
 	u, e := url.Parse(raw)
-	if e != nil || u.Scheme != "https" || u.Host == "" || u.User != nil {
+	if e != nil || (u.Scheme != "https" && !(allowHTTP && u.Scheme == "http")) || u.Host == "" || u.User != nil {
 		return nil, invalid
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
@@ -161,7 +162,7 @@ func fetch(ctx context.Context, raw string, roots *x509.CertPool) ([]byte, error
 	c := http.Client{Transport: transport}
 	c.Timeout = 30 * time.Second
 	c.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if len(via) >= 5 || req.URL.Scheme != "https" || !strings.EqualFold(req.URL.Host, u.Host) || req.URL.User != nil {
+		if u.Scheme == "http" || len(via) >= 5 || req.URL.Scheme != "https" || !strings.EqualFold(req.URL.Host, u.Host) || req.URL.User != nil {
 			return invalid
 		}
 		return nil

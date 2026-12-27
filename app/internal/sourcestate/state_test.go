@@ -405,3 +405,71 @@ func TestInputsPreserveTolerantSourceSetting(t *testing.T) {
 		t.Fatalf("got %d candidates, error %v", len(got), err)
 	}
 }
+
+func TestOptInHTTPSubscriptionRefresh(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.URL.Path != "/secret" || r.URL.RawQuery != "token=secret" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		fmt.Fprint(w, "http://127.0.0.1:1234")
+	}))
+	defer server.Close()
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "source")
+	if err := os.WriteFile(path, []byte(server.URL+"/secret?token=secret"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	configured := []config.Source{{Name: "s", Path: path, AllowInsecureHTTP: true}}
+	inputs, err := InputsFromConfig(configured)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := Open(filepath.Join(dir, "state"), inputs, source.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("got %d fetches", calls.Load())
+	}
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := Open(filepath.Join(dir, "state"), inputs, source.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(restored.Snapshot()) != 1 {
+		t.Fatal("cached snapshot was not restored")
+	}
+	if err := restored.Close(); err != nil {
+		t.Fatal(err)
+	}
+	configured[0].AllowInsecureHTTP = false
+	withoutOptIn, err := InputsFromConfig(configured)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocked, err := Open(filepath.Join(dir, "state"), withoutOptIn, source.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blocked.Close()
+	if len(blocked.Snapshot()) != 0 {
+		t.Fatal("cache restored without HTTP opt-in")
+	}
+	if err := blocked.Refresh(context.Background()); err == nil {
+		t.Fatal("HTTP source accepted without opt-in")
+	}
+}

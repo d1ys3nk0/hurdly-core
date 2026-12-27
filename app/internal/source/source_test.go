@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -210,6 +211,30 @@ func TestImportRejectsDoubleEncodedSubscription(t *testing.T) {
 		got, err := source.Import(context.Background(), []source.Input{{Name: "test", Data: []byte(double), SkipInvalid: tolerant}}, source.Options{})
 		if err == nil || len(got) != 0 {
 			t.Fatalf("double encoded source accepted with skip_invalid=%v", tolerant)
+		}
+	}
+}
+
+func TestHTTPSubscriptionRequiresOptInAndBlocksRedirects(t *testing.T) {
+	var reached atomic.Bool
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reached.Store(true)
+		fmt.Fprint(w, "http://127.0.0.1:1234")
+	}))
+	defer target.Close()
+	redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, target.URL, http.StatusFound) }))
+	defer redirect.Close()
+	for _, input := range []source.Input{
+		{Name: "s", URL: target.URL + "/secret?token=secret"},
+		{Name: "s", URL: redirect.URL + "/secret?token=secret", AllowInsecureHTTP: true},
+		{Name: "s", URL: "http://user:secret@" + strings.TrimPrefix(target.URL, "http://"), AllowInsecureHTTP: true},
+	} {
+		_, err := source.Import(context.Background(), []source.Input{input}, source.Options{})
+		if err == nil || strings.Contains(err.Error(), "secret") {
+			t.Fatalf("unsafe result: %v", err)
+		}
+		if reached.Load() {
+			t.Fatal("unexpected request to target")
 		}
 	}
 }

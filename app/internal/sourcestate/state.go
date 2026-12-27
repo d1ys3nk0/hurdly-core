@@ -241,8 +241,8 @@ func InputsFromConfig(sources []config.Source) ([]source.Input, error) {
 			return nil, errState
 		}
 		value := strings.TrimSpace(string(b))
-		in := source.Input{Name: s.Name, Data: b, SkipInvalid: s.SkipInvalid}
-		if strings.HasPrefix(value, "https://") && !strings.ContainsAny(value, "\r\n") {
+		in := source.Input{Name: s.Name, Data: b, SkipInvalid: s.SkipInvalid, AllowInsecureHTTP: s.AllowInsecureHTTP}
+		if (strings.HasPrefix(value, "https://") || (s.AllowInsecureHTTP && strings.HasPrefix(value, "http://"))) && !strings.ContainsAny(value, "\r\n") {
 			in.URL = value
 			in.Data = nil
 		}

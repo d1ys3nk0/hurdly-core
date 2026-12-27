@@ -20,9 +20,10 @@ import (
 const maxSize = 1 << 20
 
 type Source struct {
-	Name        string `json:"name"`
-	Path        string `json:"path"`
-	SkipInvalid bool   `json:"skip_invalid,omitempty"`
+	Name              string `json:"name"`
+	Path              string `json:"path"`
+	SkipInvalid       bool   `json:"skip_invalid,omitempty"`
+	AllowInsecureHTTP bool   `json:"allow_insecure_http,omitempty"`
 }
 type HealthProfile struct {
 	Name                                 string          `json:"name"`
