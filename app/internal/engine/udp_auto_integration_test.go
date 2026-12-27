@@ -92,8 +92,20 @@ func udpAutoOrigin(t *testing.T, method string) (string, *atomic.Int64) {
 				if n != 20 {
 					continue
 				}
+				remote, ok := addr.(*net.UDPAddr)
+				if !ok || remote.IP.To4() == nil {
+					continue
+				}
 				response = append([]byte(nil), b[:n]...)
 				binary.BigEndian.PutUint16(response, 0x0101)
+				binary.BigEndian.PutUint16(response[2:], 12)
+				attribute := make([]byte, 12)
+				binary.BigEndian.PutUint16(attribute, 0x0020)
+				binary.BigEndian.PutUint16(attribute[2:], 8)
+				attribute[5] = 1
+				binary.BigEndian.PutUint16(attribute[6:], uint16(remote.Port)^0x2112)
+				binary.BigEndian.PutUint32(attribute[8:], binary.BigEndian.Uint32(remote.IP.To4())^0x2112a442)
+				response = append(response, attribute...)
 			case "dns":
 				var message dnsmessage.Message
 				if message.Unpack(b[:n]) != nil {
