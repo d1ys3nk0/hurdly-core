@@ -3,6 +3,7 @@ package recovery
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -35,8 +36,11 @@ func (referenceOutbound) DialContext(context.Context, string, M.Socksaddr) (net.
 	return a, nil
 }
 func TestBackgroundConfirmsLossAndFreshlyReadmits(t *testing.T) {
-	for _, enabled := range []bool{true, false} {
-		t.Run(fmt.Sprint(enabled), func(t *testing.T) {
+	for _, scenario := range []string{"confirmed", "disabled", "survey timeout"} {
+		t.Run(scenario, func(t *testing.T) {
+			enabled := scenario != "disabled"
+			timeout := scenario == "survey timeout"
+			var attempts atomic.Int32
 			var fail atomic.Bool
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				c, b, e := w.(http.Hijacker).Hijack()
@@ -53,6 +57,14 @@ func TestBackgroundConfirmsLossAndFreshlyReadmits(t *testing.T) {
 				time.Sleep(30 * time.Millisecond)
 				status := "200 OK"
 				if fail.Load() {
+					// Each confirmed round probes once and rechecks alongside the reference.
+					// Stall only the fresh survey after the third confirmation.
+					if timeout && attempts.Add(1) == 7 {
+						c.SetReadDeadline(time.Now().Add(2 * time.Second))
+						var one [1]byte
+						c.Read(one[:])
+						return
+					}
 					status = "503 Unavailable"
 				}
 				fmt.Fprintf(c, "HTTP/1.1 %s\r\nContent-Length: 1\r\n\r\nx", status)
@@ -68,7 +80,7 @@ func TestBackgroundConfirmsLossAndFreshlyReadmits(t *testing.T) {
 			}
 			defer batch.Close()
 			bound := batch.Candidates()
-			pr := health.Profile{Name: "test", Rounds: 1, Successes: 1, Targets: []health.Target{{Required: true, Probe: health.Probe{URL: "http://fixture.test", Status: 200, Bytes: 1, Timeout: time.Second}}}}
+			pr := health.Profile{Name: "test", Rounds: 1, Successes: 1, Targets: []health.Target{{Required: true, Probe: health.Probe{URL: "http://fixture.test", Status: 200, Bytes: 1, Timeout: 3 * time.Second}}}}
 			cfg := pool.Config{Minimum: 1, ActiveLimit: 1, Parallel: 1, SurveyTimeout: time.Second, Profile: pr}
 			p := new(pool.Pool)
 			if e = p.Survey(context.Background(), cfg, bound); e != nil {
@@ -87,7 +99,12 @@ func TestBackgroundConfirmsLossAndFreshlyReadmits(t *testing.T) {
 				if i > 0 {
 					time.Sleep(time.Second)
 				}
-				if e = c.Step(context.Background()); e != nil {
+				e = c.Step(context.Background())
+				if timeout && i == 2 {
+					if !errors.Is(e, context.DeadlineExceeded) {
+						t.Fatalf("expected full survey timeout, got %v", e)
+					}
+				} else if e != nil {
 					t.Fatal(e)
 				}
 				if i < 2 && len(p.Snapshot().Active) != 1 {
