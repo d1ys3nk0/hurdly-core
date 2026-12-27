@@ -15,6 +15,8 @@ class ReleaseTest(unittest.TestCase):
             root = Path(tmp)
             cmd = root / "app/cmd/hurdly"
             cmd.mkdir(parents=True)
+            (root / "app/examples").mkdir()
+            (root / "app/examples/docker-gateway.json").write_text("{}")
             (root / "LICENSE").write_text("fixture license")
             (root / "app/go.mod").write_text("module example.org/hurdly\n\ngo 1.26\n")
             main = cmd / "main.go"
@@ -25,7 +27,12 @@ class ReleaseTest(unittest.TestCase):
                 subprocess.run(["git", *args], cwd=root, check=True)
             main.write_text("invalid uncommitted code")
             out = root / "output"
-            subprocess.run([sys.executable, script, "v1.2.3", out], cwd=root, check=True)
+            subprocess.run([sys.executable, script, "v1.2.3", out, "--image-context", root / "image"], cwd=root, check=True)
+            for arch in ("amd64", "arm64"):
+                with tarfile.open(out / f"hurdly-v1.2.3-linux-{arch}.tar.gz") as archive:
+                    self.assertEqual(archive.extractfile("hurdly").read(),
+                                     (root / "image" / arch / "hurdly").read_bytes())
+            self.assertEqual((root / "image/gateway.json").read_text(), "{}")
             lines = (out / "SHA256SUMS").read_text().splitlines()
             self.assertEqual(len(lines), 6)
             for line in lines:

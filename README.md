@@ -4,7 +4,7 @@ Hurdly is an independent proxy gateway and VPN project. The entrypoint runs an e
 
 ## Downloads
 
-[GitHub releases](https://github.com/d1ys3nk0/hurdly-core/releases) provide Linux and Darwin CLI archives for amd64 and arm64, Windows amd64, source with vendored dependencies and SHA-256 checksums. The Linux image is available as `ghcr.io/d1ys3nk0/hurdly:v0.1.0`. Its default configuration is a loopback-only direct HTTP proxy.
+[GitHub releases](https://github.com/d1ys3nk0/hurdly-core/releases) provide Linux and Darwin CLI archives for amd64 and arm64, Windows amd64, source with vendored dependencies and SHA-256 checksums. Pull the matching Linux image with `docker pull ghcr.io/d1ys3nk0/hurdly:<tag>`, replacing `<tag>` with the release version including its leading `v`. Its default configuration is a loopback-only direct HTTP proxy.
 
 For proxy pools, start with the [resilient gateway example](app/examples/resilient.json). Replace the placeholder probe targets and supply a subscription. Review the [configuration](app/docs/configuration.md) before allowing independent health checks to contact those targets directly. See [monitoring](app/docs/monitoring.md) for per-provider transfers and [management](app/docs/management.md) for pool counts and recovery liveness.
 
@@ -26,7 +26,7 @@ Build a local image with `docker build -t hurdly:local app`, then start the defa
 
 The command is `hurdly`, the Go module is `github.com/d1ys3nk0/hurdly-core/app`, and the release container image is `ghcr.io/d1ys3nk0/hurdly`. Hurdly does not depend on SBM.
 
-Releases use a single canonical `vMAJOR.MINOR.PATCH` version across components. Development builds report `dev`; release tooling must set the command's version consistently. See [release instructions](RELEASE.md) for building CLI archives, corresponding source and the multi-platform image.
+Releases use a single canonical `vMAJOR.MINOR.PATCH` version across components. Development builds report `dev`; release tooling must set the command's version consistently. Pushing a stable version tag automatically publishes the CLI archives, corresponding source and multi-platform image after CI passes. See [release instructions](RELEASE.md).
 
 ## License and dependencies
 

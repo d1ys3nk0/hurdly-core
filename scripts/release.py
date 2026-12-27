@@ -64,7 +64,24 @@ def archive(path, root):
             tar.add(entry, arcname=entry.name)
 
 
-def build(version, out, work):
+def image_context(source, work, dest):
+    dest.mkdir()
+    for arch in ("amd64", "arm64"):
+        shutil.copytree(work / f"linux-{arch}", dest / arch)
+    shutil.copy(source / "app/examples/docker-gateway.json", dest / "gateway.json")
+    (dest / "Dockerfile").write_text("""FROM --platform=$BUILDPLATFORM golang:1.26 AS certs
+FROM scratch
+ARG TARGETARCH
+COPY --from=certs /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY ${TARGETARCH}/ /
+COPY gateway.json /etc/hurdly/gateway.json
+USER 65532:65532
+ENTRYPOINT ["/hurdly"]
+CMD ["run", "/etc/hurdly/gateway.json"]
+""")
+
+
+def build(version, out, work, image):
     revision = output("git", "rev-parse", "HEAD")
     source = work / "source"
     source.mkdir()
@@ -92,6 +109,8 @@ def build(version, out, work):
                         "-ldflags", f"-s -w -X main.version={version}",
                         "-o", bundle / binary, "./cmd/hurdly"], cwd=app, env=env, check=True)
         archive(out / f"hurdly-{version}-{target}.tar.gz", bundle)
+    if image:
+        image_context(source, work, image)
     with (out / "SHA256SUMS").open("x") as sums:
         for path in sorted(out.glob("*.tar.gz")):
             with path.open("rb") as stream:
@@ -103,9 +122,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("version")
     parser.add_argument("output", type=Path)
+    parser.add_argument("--image-context", type=Path)
     args = parser.parse_args()
     if not re.fullmatch(r"v(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", args.version):
         parser.error("expected vMAJOR.MINOR.PATCH")
     args.output.mkdir()
     with tempfile.TemporaryDirectory() as tmp:
-        build(args.version, args.output.resolve(), Path(tmp))
+        build(args.version, args.output.resolve(), Path(tmp), args.image_context)
