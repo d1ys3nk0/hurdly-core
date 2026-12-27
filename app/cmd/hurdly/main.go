@@ -8,8 +8,9 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/d1ys3nk0/hurdly/app/internal/config"
-	"github.com/d1ys3nk0/hurdly/app/internal/engine"
+	"github.com/d1ys3nk0/hurdly-core/app/core"
+	"github.com/d1ys3nk0/hurdly-core/app/internal/config"
+	"github.com/d1ys3nk0/hurdly-core/app/internal/engine"
 )
 
 // version is set by release builds.
@@ -39,9 +40,9 @@ func main() {
 		return
 	}
 	if len(os.Args) == 3 && os.Args[1] == "check" {
-		c, err := config.Load(os.Args[2])
+		c, err := core.Load(os.Args[2])
 		if err == nil {
-			err = engine.ValidatePortable(c)
+			err = core.Validate(c)
 		}
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
@@ -72,21 +73,28 @@ func run(path string) error {
 	var instance interface{ Close() error }
 	var stopControl func()
 	if _, portable := fields["listeners"]; portable {
-		c, loadErr := config.Load(path)
-		if loadErr != nil {
-			return loadErr
+		var running interface {
+			Close() error
+			SourceFailures() int
 		}
-		var portable *engine.PortableRuntime
 		if os.Getenv("HURDLY_CONTROL_TOKEN_FILE") != "" {
-			portable, stopControl, err = startManaged(ctx, path, c)
+			c, loadErr := config.Load(path)
+			if loadErr != nil {
+				return loadErr
+			}
+			running, stopControl, err = startManaged(ctx, path, c)
 		} else {
-			portable, err = engine.StartPortableRuntime(ctx, c, engine.PortableOptions{})
+			var c *core.Config
+			c, err = core.Load(path)
+			if err == nil {
+				running, err = core.Start(ctx, c)
+			}
 		}
 		if err == nil {
-			if portable.SourceFailures() > 0 {
+			instance = running
+			if running.SourceFailures() > 0 {
 				fmt.Fprintln(os.Stderr, "warning: one or more sources unavailable")
 			}
-			instance = portable
 		}
 	} else {
 		instance, err = engine.Start(ctx, data)

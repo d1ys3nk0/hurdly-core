@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/d1ys3nk0/hurdly/app/internal/watchdog"
+	"github.com/d1ys3nk0/hurdly-core/app/internal/watchdog"
 )
 
 func TestProbeThroughListenerAndStatus(t *testing.T) {

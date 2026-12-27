@@ -10,8 +10,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/d1ys3nk0/hurdly/app/internal/health"
-	"github.com/d1ys3nk0/hurdly/app/internal/source"
+	"github.com/d1ys3nk0/hurdly-core/app/internal/health"
+	"github.com/d1ys3nk0/hurdly-core/app/internal/source"
 	box "github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/include"

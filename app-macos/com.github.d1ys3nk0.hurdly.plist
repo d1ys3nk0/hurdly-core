@@ -1,8 +1,0 @@
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-<key>Label</key><string>com.github.d1ys3nk0.hurdly</string>
-<key>ProgramArguments</key><array><string>/usr/local/libexec/hurdly/hurdly</string><string>run</string><string>/Library/Application Support/Hurdly/config.json</string></array>
-<key>EnvironmentVariables</key><dict><key>HURDLY_CONTROL_TOKEN_FILE</key><string>/var/db/hurdly/control.token</string><key>HURDLY_EVENTS_TOKEN_FILE</key><string>/var/db/hurdly/events.token</string></dict>
-<key>RunAtLoad</key><true/><key>KeepAlive</key><true/><key>ThrottleInterval</key><integer>30</integer>
-</dict></plist>

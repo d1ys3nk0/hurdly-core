@@ -7,12 +7,12 @@ import (
 	"sync"
 	"time"
 
-	"github.com/d1ys3nk0/hurdly/app/internal/candidateroute"
-	"github.com/d1ys3nk0/hurdly/app/internal/config"
-	"github.com/d1ys3nk0/hurdly/app/internal/pool"
-	"github.com/d1ys3nk0/hurdly/app/internal/selection"
-	"github.com/d1ys3nk0/hurdly/app/internal/source"
-	"github.com/d1ys3nk0/hurdly/app/internal/sourcestate"
+	"github.com/d1ys3nk0/hurdly-core/app/internal/candidateroute"
+	"github.com/d1ys3nk0/hurdly-core/app/internal/config"
+	"github.com/d1ys3nk0/hurdly-core/app/internal/pool"
+	"github.com/d1ys3nk0/hurdly-core/app/internal/selection"
+	"github.com/d1ys3nk0/hurdly-core/app/internal/source"
+	"github.com/d1ys3nk0/hurdly-core/app/internal/sourcestate"
 	box "github.com/sagernet/sing-box"
 )
 

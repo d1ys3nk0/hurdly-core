@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/d1ys3nk0/hurdly/app/internal/config"
+	"github.com/d1ys3nk0/hurdly-core/app/internal/config"
 )
 
 func TestExamples(t *testing.T) {

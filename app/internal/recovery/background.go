@@ -6,8 +6,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/d1ys3nk0/hurdly/app/internal/candidateroute"
-	"github.com/d1ys3nk0/hurdly/app/internal/pool"
+	"github.com/d1ys3nk0/hurdly-core/app/internal/candidateroute"
+	"github.com/d1ys3nk0/hurdly-core/app/internal/pool"
 )
 
 // Controller periodically rechecks one pool and retries quarantined candidates.

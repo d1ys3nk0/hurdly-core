@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/d1ys3nk0/hurdly/app/internal/management"
+	"github.com/d1ys3nk0/hurdly-core/app/internal/management"
 )
 
 func TestHookCancellationStopsChild(t *testing.T) {

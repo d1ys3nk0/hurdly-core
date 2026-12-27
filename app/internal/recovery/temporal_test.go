@@ -4,16 +4,16 @@ import (
 	"bufio"
 	"context"
 	"fmt"
-	"github.com/d1ys3nk0/hurdly/app/internal/candidateroute"
-	"github.com/d1ys3nk0/hurdly/app/internal/pool"
-	"github.com/d1ys3nk0/hurdly/app/internal/source"
+	"github.com/d1ys3nk0/hurdly-core/app/internal/candidateroute"
+	"github.com/d1ys3nk0/hurdly-core/app/internal/pool"
+	"github.com/d1ys3nk0/hurdly-core/app/internal/source"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/d1ys3nk0/hurdly/app/internal/health"
+	"github.com/d1ys3nk0/hurdly-core/app/internal/health"
 )
 
 func TestPeerEvidenceRequiresOverlappingProbeWindows(t *testing.T) {

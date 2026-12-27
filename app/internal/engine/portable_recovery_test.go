@@ -14,9 +14,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/d1ys3nk0/hurdly/app/internal/config"
-	"github.com/d1ys3nk0/hurdly/app/internal/recovery"
-	"github.com/d1ys3nk0/hurdly/app/internal/source"
+	"github.com/d1ys3nk0/hurdly-core/app/internal/config"
+	"github.com/d1ys3nk0/hurdly-core/app/internal/recovery"
+	"github.com/d1ys3nk0/hurdly-core/app/internal/source"
 )
 
 func TestPortableStreamsSurvivePartialRecovery(t *testing.T) {

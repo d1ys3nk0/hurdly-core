@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/d1ys3nk0/hurdly/app/internal/pool"
+	"github.com/d1ys3nk0/hurdly-core/app/internal/pool"
 )
 
 func TestWeightedRespondsToEachMeasurement(t *testing.T) {

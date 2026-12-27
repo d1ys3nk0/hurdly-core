@@ -1,8 +1,8 @@
 package routing_test
 
 import (
-	"github.com/d1ys3nk0/hurdly/app/internal/config"
-	"github.com/d1ys3nk0/hurdly/app/internal/routing"
+	"github.com/d1ys3nk0/hurdly-core/app/internal/config"
+	"github.com/d1ys3nk0/hurdly-core/app/internal/routing"
 	"testing"
 )
 

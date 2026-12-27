@@ -6,9 +6,9 @@ import (
 	"errors"
 	"sync"
 
-	"github.com/d1ys3nk0/hurdly/app/internal/candidateroute"
-	"github.com/d1ys3nk0/hurdly/app/internal/health"
-	"github.com/d1ys3nk0/hurdly/app/internal/pool"
+	"github.com/d1ys3nk0/hurdly-core/app/internal/candidateroute"
+	"github.com/d1ys3nk0/hurdly-core/app/internal/health"
+	"github.com/d1ys3nk0/hurdly-core/app/internal/pool"
 )
 
 // Reference is an explicitly enabled, independent monitoring route. It is not

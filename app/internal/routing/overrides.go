@@ -11,7 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/d1ys3nk0/hurdly/app/internal/config"
+	"github.com/d1ys3nk0/hurdly-core/app/internal/config"
 )
 
 // Dispatcher publishes immutable snapshots while flows select routes concurrently.

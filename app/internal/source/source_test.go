@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/d1ys3nk0/hurdly/app/internal/engine"
-	"github.com/d1ys3nk0/hurdly/app/internal/source"
+	"github.com/d1ys3nk0/hurdly-core/app/internal/engine"
+	"github.com/d1ys3nk0/hurdly-core/app/internal/source"
 )
 
 func TestImportDeduplicatesAcrossSources(t *testing.T) {

@@ -4,7 +4,7 @@ import (
 	"context"
 	"time"
 
-	"github.com/d1ys3nk0/hurdly/app/internal/recovery"
+	"github.com/d1ys3nk0/hurdly-core/app/internal/recovery"
 )
 
 // runPoolRecovery waits one interval after initial qualification before probing.

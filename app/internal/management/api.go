@@ -16,7 +16,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/d1ys3nk0/hurdly/app/internal/config"
+	"github.com/d1ys3nk0/hurdly-core/app/internal/config"
 )
 
 var ErrUnavailable = errors.New("operation unavailable")

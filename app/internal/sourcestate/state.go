@@ -13,10 +13,10 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/d1ys3nk0/hurdly/app/internal/config"
+	"github.com/d1ys3nk0/hurdly-core/app/internal/config"
 	"time"
 
-	"github.com/d1ys3nk0/hurdly/app/internal/source"
+	"github.com/d1ys3nk0/hurdly-core/app/internal/source"
 )
 
 const maxStateBytes = 16 << 20

@@ -1,6 +1,6 @@
 package pool
 
-import "github.com/d1ys3nk0/hurdly/app/internal/candidateroute"
+import "github.com/d1ys3nk0/hurdly-core/app/internal/candidateroute"
 
 // Eligible reports active membership for this particular open candidate generation.
 // Callers must also manage the batch lifetime while using the candidate.

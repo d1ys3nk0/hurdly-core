@@ -1,18 +1,26 @@
-# Hurdly
+# Hurdly Core
 
 Hurdly is an independent proxy gateway and VPN project. The entrypoint runs an embedded sing-box engine with a portable Hurdly configuration or a raw sing-box JSON configuration. Portable configuration supports policies, pools and optional authenticated local controls; see [management controls](app/docs/management.md).
 
 ## Build and test
 
-Install Go 1.26 or later and [Task](https://taskfile.dev/). The module lives in `app/` and has no Apple assets. From the repository root, run `task check`. To work in the application independently, run `task check` from `app/`. The resulting executable is `app/bin/hurdly`; run `app/bin/hurdly version` to inspect its version, or `app/bin/hurdly run config.json` to run a sing-box configuration in the foreground. Stop it with SIGINT or SIGTERM. This temporary engine entrypoint accepts the pinned engine’s configuration format; Hurdly’s own configuration is planned separately.
+Install Go 1.26 or later and [Task](https://taskfile.dev/). The module lives in `app/` and has no Apple assets. From the repository root, run `task check`. To work in the application independently, run `task check` from `app/`. The resulting executable is `app/bin/hurdly`; run `app/bin/hurdly version` to inspect its version, or `app/bin/hurdly run config.json` to run a sing-box configuration in the foreground. Stop it with SIGINT or SIGTERM. The same executable supports portable Hurdly and raw sing-box configuration.
 
-The Go 1.26 module floor is a conservative supported baseline for this scaffold, selected independently of the installed Go 1.27.5 toolchain. The pinned engine also requires Go 1.26.
+The Go module and pinned engine require Go 1.26.
+
+The CLI provides `version`, `run`, `check`, `watchdog`, `status`, `pools`, `servers`, `events`, `select`, `resurvey`, `diagnose`, and `reload`. See [management controls](app/docs/management.md) for control commands.
+
+## Integration
+
+The portable Go API is available at `github.com/d1ys3nk0/hurdly-core/app/core`: call `core.Load(path)`, `core.Validate(config)`, and `core.Start(ctx, config)`, then close the returned runtime. The configuration path resolves relative source files against its directory. Build with the same `with_quic,with_utls` tags as the CLI.
+
+Build a local image with `docker build -t hurdly:local app`, then start the default gateway with `docker run --rm --read-only --network host hurdly:local`. See the [Docker gateway guide](app/docs/docker-gateway.md) for network requirements and configuration. The optional macOS integration is maintained in [hurdly-macos](https://github.com/d1ys3nk0/hurdly-macos).
 
 ## Identity and releases
 
-The command is `hurdly`, the Go module is `github.com/d1ys3nk0/hurdly/app`, and the planned container image is `ghcr.io/d1ys3nk0/hurdly`. Future macOS integration must use its own Hurdly identifiers, credentials, and installation paths. Hurdly does not depend on SBM.
+The command is `hurdly`, the Go module is `github.com/d1ys3nk0/hurdly-core/app`, and the planned container image is `ghcr.io/d1ys3nk0/hurdly`. Hurdly does not depend on SBM.
 
-Releases use a single canonical `vMAJOR.MINOR.PATCH` version across components. Development builds report `dev`; release tooling must set the command's version consistently. No release automation is included in this scaffold.
+Releases use a single canonical `vMAJOR.MINOR.PATCH` version across components. Development builds report `dev`; release tooling must set the command's version consistently. No release automation is included.
 
 ## License and dependencies
 

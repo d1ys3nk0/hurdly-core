@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/d1ys3nk0/hurdly/app/internal/engine"
-	. "github.com/d1ys3nk0/hurdly/app/internal/health"
+	"github.com/d1ys3nk0/hurdly-core/app/internal/engine"
+	. "github.com/d1ys3nk0/hurdly-core/app/internal/health"
 )
 
 func TestUDPQualificationDoesNotChangeTCPAdmission(t *testing.T) {

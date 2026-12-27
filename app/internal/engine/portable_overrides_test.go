@@ -14,9 +14,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/d1ys3nk0/hurdly/app/internal/config"
-	"github.com/d1ys3nk0/hurdly/app/internal/engine"
-	"github.com/d1ys3nk0/hurdly/app/internal/routing"
+	"github.com/d1ys3nk0/hurdly-core/app/internal/config"
+	"github.com/d1ys3nk0/hurdly-core/app/internal/engine"
+	"github.com/d1ys3nk0/hurdly-core/app/internal/routing"
 )
 
 func TestPortableLiveOverrides(t *testing.T) {

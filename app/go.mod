@@ -1,4 +1,4 @@
-module github.com/d1ys3nk0/hurdly/app
+module github.com/d1ys3nk0/hurdly-core/app
 
 go 1.26.0
 

@@ -19,10 +19,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/d1ys3nk0/hurdly/app/internal/config"
-	"github.com/d1ys3nk0/hurdly/app/internal/management"
-	"github.com/d1ys3nk0/hurdly/app/internal/routing"
-	"github.com/d1ys3nk0/hurdly/app/internal/watchdog"
+	"github.com/d1ys3nk0/hurdly-core/app/internal/config"
+	"github.com/d1ys3nk0/hurdly-core/app/internal/management"
+	"github.com/d1ys3nk0/hurdly-core/app/internal/routing"
+	"github.com/d1ys3nk0/hurdly-core/app/internal/watchdog"
 )
 
 func TestManagedRuntimeReloadAndControls(t *testing.T) {

@@ -14,7 +14,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/d1ys3nk0/hurdly/app/internal/health"
+	"github.com/d1ys3nk0/hurdly-core/app/internal/health"
 )
 
 const maxSize = 1 << 20

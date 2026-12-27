@@ -9,7 +9,7 @@ import (
 	"os"
 	"time"
 
-	"github.com/d1ys3nk0/hurdly/app/internal/watchdog"
+	"github.com/d1ys3nk0/hurdly-core/app/internal/watchdog"
 )
 
 func runWatchdog(ctx context.Context, args []string, stdout, stderr io.Writer) int {

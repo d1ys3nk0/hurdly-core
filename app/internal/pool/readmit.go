@@ -7,8 +7,8 @@ import (
 	"sort"
 	"time"
 
-	"github.com/d1ys3nk0/hurdly/app/internal/candidateroute"
-	"github.com/d1ys3nk0/hurdly/app/internal/health"
+	"github.com/d1ys3nk0/hurdly-core/app/internal/candidateroute"
+	"github.com/d1ys3nk0/hurdly-core/app/internal/health"
 )
 
 // Readmit probes a known candidate afresh before adding it back to this pool.

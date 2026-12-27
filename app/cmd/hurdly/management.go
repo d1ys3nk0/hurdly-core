@@ -15,12 +15,12 @@ import (
 
 	"time"
 
-	"github.com/d1ys3nk0/hurdly/app/internal/config"
-	"github.com/d1ys3nk0/hurdly/app/internal/engine"
-	"github.com/d1ys3nk0/hurdly/app/internal/management"
-	"github.com/d1ys3nk0/hurdly/app/internal/pool"
-	"github.com/d1ys3nk0/hurdly/app/internal/routing"
-	"github.com/d1ys3nk0/hurdly/app/internal/watchdog"
+	"github.com/d1ys3nk0/hurdly-core/app/internal/config"
+	"github.com/d1ys3nk0/hurdly-core/app/internal/engine"
+	"github.com/d1ys3nk0/hurdly-core/app/internal/management"
+	"github.com/d1ys3nk0/hurdly-core/app/internal/pool"
+	"github.com/d1ys3nk0/hurdly-core/app/internal/routing"
+	"github.com/d1ys3nk0/hurdly-core/app/internal/watchdog"
 )
 
 const defaultControlAddress = "127.0.0.1:8765"
