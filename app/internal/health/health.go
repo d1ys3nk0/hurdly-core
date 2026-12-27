@@ -29,6 +29,8 @@ func NewDirectReference() *Route { return &Route{directOutbound{}} }
 
 type directOutbound struct{ adapter.Outbound }
 
+func (directOutbound) Type() string { return "direct" }
+
 func (directOutbound) DialContext(ctx context.Context, network string, address M.Socksaddr) (net.Conn, error) {
 	return (&net.Dialer{}).DialContext(ctx, network, address.String())
 }
@@ -55,6 +57,11 @@ type Target struct {
 type UDPProbe struct {
 	Address, Request, Expected string
 	Timeout                    time.Duration
+	Mode                       string
+	Strategies                 []string
+	Providers                  []UDPProvider
+	Rounds, Successes          int
+	Interval                   time.Duration
 }
 type Profile struct {
 	Name                                 string
@@ -76,6 +83,7 @@ type Decision struct {
 	Eligible     bool
 	UDPAvailable bool
 	Results      [][]Measurement
+	UDPResults   []UDPMeasurement
 }
 
 // Assessment distinguishes a confirmed candidate-path failure from an
@@ -173,17 +181,12 @@ func (m *Monitor) Evaluate(ctx context.Context, route *Route, p Profile, freshne
 		}
 		d.Eligible = successes >= p.Successes
 	}
-	if p.UDP != nil && d.Eligible {
-		successes := 0
-		for i := 0; i < p.Rounds; i++ {
-			if err := route.UDP(ctx, p.UDP.Address, []byte(p.UDP.Request), []byte(p.UDP.Expected), p.UDP.Timeout); err == nil {
-				successes++
-			}
-			if err := ctx.Err(); err != nil {
-				return Decision{}, err
-			}
+	if p.UDP != nil {
+		udp, err := m.EvaluateUDP(ctx, route, p)
+		if err != nil {
+			return Decision{}, err
 		}
-		d.UDPAvailable = successes >= p.Successes
+		d.UDPAvailable, d.UDPResults = udp.UDPAvailable, udp.UDPResults
 	}
 	return d, nil
 }
@@ -194,10 +197,8 @@ func ValidateProfile(p Profile) error {
 		return errors.New("invalid profile")
 	}
 	if p.UDP != nil {
-		host, port, err := net.SplitHostPort(p.UDP.Address)
-		number, portErr := strconv.Atoi(port)
-		if err != nil || host == "" || portErr != nil || number < 1 || number > 65535 || len(p.UDP.Request) == 0 || len(p.UDP.Request) > 1024 || len(p.UDP.Expected) == 0 || len(p.UDP.Expected) > 1024 || p.UDP.Timeout <= 0 || p.UDP.Timeout > 10*time.Minute {
-			return errors.New("invalid UDP probe")
+		if err := validateUDPProbe(p.UDP); err != nil {
+			return err
 		}
 	}
 	required := false

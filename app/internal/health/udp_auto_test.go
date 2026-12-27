@@ -1,0 +1,114 @@
+package health
+
+import (
+	"context"
+	"encoding/binary"
+	"net"
+	"testing"
+	"time"
+
+	"golang.org/x/net/dns/dnsmessage"
+)
+
+func TestAutoSTUNQualificationMatchesTransaction(t *testing.T) {
+	sock, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sock.Close()
+	go func() {
+		b := make([]byte, 512)
+		for {
+			n, addr, e := sock.ReadFrom(b)
+			if e != nil {
+				return
+			}
+			if n != 20 {
+				continue
+			}
+			reply := append([]byte(nil), b[:n]...)
+			binary.BigEndian.PutUint16(reply, 0x0101)
+			_, _ = sock.WriteTo(reply, addr)
+		}
+	}()
+	p := Profile{Name: "fixture", Rounds: 3, Successes: 2, UDP: &UDPProbe{Mode: "auto", Strategies: []string{"stun"}, Providers: []UDPProvider{{ID: "local", Method: "stun", Address: sock.LocalAddr().String()}}, Timeout: time.Second, Rounds: 3, Successes: 2}}
+	d, err := new(Monitor).EvaluateUDP(context.Background(), NewDirectReference(), p)
+	if err != nil || !d.UDPAvailable || len(d.UDPResults) != 3 {
+		t.Fatalf("decision=%+v err=%v", d, err)
+	}
+}
+
+func TestSTUNRejectsMismatchedAndMalformedResponses(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		modify func([]byte) []byte
+	}{
+		{"transaction", func(b []byte) []byte { b[8] ^= 1; return b }},
+		{"type", func(b []byte) []byte { b[1] = 0x11; return b }},
+		{"length", func(b []byte) []byte { b[3] = 4; return b }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			sock, err := net.ListenPacket("udp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sock.Close()
+			go func() {
+				b := make([]byte, 512)
+				for {
+					n, addr, err := sock.ReadFrom(b)
+					if err != nil {
+						return
+					}
+					response := append([]byte(nil), b[:n]...)
+					binary.BigEndian.PutUint16(response, 0x0101)
+					_, _ = sock.WriteTo(test.modify(response), addr)
+				}
+			}()
+			p := Profile{Name: "fixture", UDP: &UDPProbe{Mode: "auto", Strategies: []string{"stun"}, Providers: []UDPProvider{{ID: "test", Method: "stun", Address: sock.LocalAddr().String()}}, Timeout: time.Second}}
+			d, err := new(Monitor).EvaluateUDP(context.Background(), NewDirectReference(), p)
+			if err != nil || d.UDPAvailable {
+				t.Fatalf("decision=%+v err=%v", d, err)
+			}
+		})
+	}
+}
+
+func TestUDPHostnameCannotUseDirectReference(t *testing.T) {
+	p := Profile{Name: "fixture", UDP: &UDPProbe{Mode: "auto", Strategies: []string{"stun"}, Providers: []UDPProvider{{ID: "test", Method: "stun", Address: "example.com:3478"}}, Timeout: time.Second}}
+	d, err := new(Monitor).EvaluateUDP(context.Background(), NewDirectReference(), p)
+	if err != nil || d.UDPAvailable || len(d.UDPResults) != 3 || d.UDPResults[0].OK {
+		t.Fatalf("decision=%+v err=%v", d, err)
+	}
+}
+
+func TestDNSOnlyQualifiesMatchingResponses(t *testing.T) {
+	sock, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sock.Close()
+	go func() {
+		b := make([]byte, 512)
+		for {
+			n, addr, err := sock.ReadFrom(b)
+			if err != nil {
+				return
+			}
+			var message dnsmessage.Message
+			if message.Unpack(b[:n]) != nil {
+				continue
+			}
+			message.Header.Response = true
+			response, err := message.Pack()
+			if err == nil {
+				_, _ = sock.WriteTo(response, addr)
+			}
+		}
+	}()
+	p := Profile{Name: "fixture", UDP: &UDPProbe{Mode: "auto", Strategies: []string{"dns"}, Providers: []UDPProvider{{ID: "test", Method: "dns", Address: sock.LocalAddr().String()}}, Timeout: time.Second}}
+	d, err := new(Monitor).EvaluateUDP(context.Background(), NewDirectReference(), p)
+	if err != nil || !d.UDPAvailable || len(d.UDPResults) != 3 {
+		t.Fatalf("decision=%+v err=%v", d, err)
+	}
+}

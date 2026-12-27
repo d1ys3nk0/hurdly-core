@@ -38,10 +38,22 @@ type HealthProfile struct {
 }
 
 type HealthUDPProbe struct {
-	Address   string `json:"address"`
-	Request   string `json:"request"`
-	Expected  string `json:"expected"`
-	TimeoutMS int    `json:"timeout_ms,omitempty"`
+	Address         string              `json:"address"`
+	Request         string              `json:"request"`
+	Expected        string              `json:"expected"`
+	TimeoutMS       int                 `json:"timeout_ms,omitempty"`
+	Mode            string              `json:"mode,omitempty"`
+	Strategies      []string            `json:"strategies,omitempty"`
+	Providers       []HealthUDPProvider `json:"providers,omitempty"`
+	Rounds          int                 `json:"rounds,omitempty"`
+	Successes       int                 `json:"successes,omitempty"`
+	IntervalSeconds int                 `json:"interval_seconds,omitempty"`
+}
+
+type HealthUDPProvider struct {
+	ID      string `json:"id"`
+	Method  string `json:"method"`
+	Address string `json:"address"`
 }
 
 // HealthTarget describes one HTTP transfer. Omitted status, timeout and required
@@ -62,8 +74,17 @@ func (h HealthProfile) Profile() health.Profile {
 		timeout := h.UDP.TimeoutMS
 		if timeout == 0 {
 			timeout = 5000
+			if h.UDP.Mode == "auto" {
+				timeout = 3000
+			}
 		}
-		p.UDP = &health.UDPProbe{Address: h.UDP.Address, Request: h.UDP.Request, Expected: h.UDP.Expected, Timeout: time.Duration(timeout) * time.Millisecond}
+		p.UDP = &health.UDPProbe{Address: h.UDP.Address, Request: h.UDP.Request, Expected: h.UDP.Expected, Timeout: time.Duration(timeout) * time.Millisecond, Mode: h.UDP.Mode, Strategies: append([]string(nil), h.UDP.Strategies...), Rounds: h.UDP.Rounds, Successes: h.UDP.Successes, Interval: time.Duration(h.UDP.IntervalSeconds) * time.Second}
+		for _, provider := range h.UDP.Providers {
+			p.UDP.Providers = append(p.UDP.Providers, health.UDPProvider{ID: provider.ID, Method: provider.Method, Address: provider.Address})
+		}
+		if h.UDP.Mode == "auto" && len(h.UDP.Providers) == 0 {
+			p.UDP.Providers = health.DefaultUDPProviders(p.UDP.Strategies)
+		}
 	}
 	for _, t := range h.Targets {
 		status := t.Status
@@ -298,7 +319,7 @@ func (c *Config) validate() error {
 				return fmt.Errorf("health_profiles[%d]: invalid targets", i)
 			}
 		}
-		if h.UDP != nil && (h.UDP.TimeoutMS < 0 || h.UDP.TimeoutMS > 600000) {
+		if h.UDP != nil && (h.UDP.TimeoutMS < 0 || h.UDP.TimeoutMS > 600000 || h.UDP.IntervalSeconds < 0 || h.UDP.IntervalSeconds > 86400) {
 			return fmt.Errorf("health_profiles[%d]: invalid UDP probe", i)
 		}
 		if len(h.Targets) > 0 || h.UDP != nil {
