@@ -69,19 +69,11 @@ func (p *Pool) ReplaceLost(ctx context.Context, c Config, bound []candidateroute
 	}
 	p.snapshot = Snapshot{Generation: generation + 1, State: state, Active: append([]Member(nil), active...), Reserve: append([]Member(nil), previous.Reserve...), Complete: previous.Complete}
 	p.running = true
-	epoch := p.udpEpoch
 	p.mu.Unlock()
-	parent := ctx
-	var promoted []candidateroute.Candidate
 	defer func() {
 		p.mu.Lock()
 		p.running = false
 		p.mu.Unlock()
-		if c.Profile.UDP != nil {
-			for _, candidate := range promoted {
-				p.launchUDP(parent, c, candidate, epoch)
-			}
-		}
 	}()
 	ctx, cancel := context.WithTimeout(ctx, c.SurveyTimeout)
 	defer cancel()
@@ -116,7 +108,6 @@ func (p *Pool) ReplaceLost(ctx context.Context, c Config, bound []candidateroute
 				}
 				successes, attempts := probeCounts(d)
 				active = append(active, Member{ID: m.ID, UDPAvailable: false, Median: median, ProbeSuccesses: successes, ProbeAttempts: attempts})
-				promoted = append(promoted, lookup[m.ID])
 				continue
 			}
 		}

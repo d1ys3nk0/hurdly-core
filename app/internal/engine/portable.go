@@ -202,10 +202,23 @@ type blockedCounters struct {
 	onChange func()
 	mu       sync.Mutex
 	values   map[string]uint64
+	udp      map[string]uint64
 }
 
 func (d *portableDispatcher) block(reason string) {
 	d.blocked.record(reason)
+}
+
+func (d *portableDispatcher) blockUDP(pool, reason string) {
+	if b := d.blocked; b != nil {
+		b.mu.Lock()
+		if b.udp == nil {
+			b.udp = make(map[string]uint64)
+		}
+		b.udp[pool]++
+		b.mu.Unlock()
+	}
+	d.block(reason)
 }
 
 func (b *blockedCounters) record(reason string) {
@@ -345,7 +358,7 @@ func (d *portableDispatcher) NewPacketConnection(ctx context.Context, conn N.Pac
 				d.directUDP(ctx, conn, m, close, decision)
 				return
 			}
-			d.block("pool_unavailable")
+			d.blockUDP(decision.Pool, "pool_unavailable")
 			_ = N.CloseOnHandshakeFailure(conn, close, errors.New("route unavailable"))
 			return
 		}
@@ -362,7 +375,7 @@ func (d *portableDispatcher) NewPacketConnection(ctx context.Context, conn N.Pac
 		if selector == nil {
 			d.selectors.mu.RUnlock()
 			if releaseGeneration == nil && hasGeneration {
-				d.block("generation_unavailable")
+				d.blockUDP(decision.Pool, "generation_unavailable")
 				_ = N.CloseOnHandshakeFailure(conn, close, errors.New("route unavailable"))
 				return
 			}
@@ -370,7 +383,7 @@ func (d *portableDispatcher) NewPacketConnection(ctx context.Context, conn N.Pac
 				d.directUDP(ctx, conn, m, close, decision)
 				return
 			}
-			d.block("pool_unavailable")
+			d.blockUDP(decision.Pool, "pool_unavailable")
 			_ = N.CloseOnHandshakeFailure(conn, close, errors.New("route unavailable"))
 			return
 		}
@@ -391,9 +404,9 @@ func (d *portableDispatcher) NewPacketConnection(ctx context.Context, conn N.Pac
 				return
 			}
 			if errors.Is(err, selection.ErrRestricted) {
-				d.block("selection_restricted")
+				d.blockUDP(decision.Pool, "selection_restricted")
 			} else {
-				d.block("pool_unavailable")
+				d.blockUDP(decision.Pool, "pool_unavailable")
 			}
 			_ = N.CloseOnHandshakeFailure(conn, close, errors.New("route unavailable"))
 			return

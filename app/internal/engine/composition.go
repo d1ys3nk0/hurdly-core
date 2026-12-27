@@ -436,6 +436,13 @@ func (r *PortableRuntime) BlockedReasons() map[string]uint64 {
 	return out
 }
 
+// BlockedUDP counts UDP flows blocked during PROXY selection for a pool.
+func (r *PortableRuntime) BlockedUDP(name string) uint64 {
+	r.blocked.mu.Lock()
+	defer r.blocked.mu.Unlock()
+	return r.blocked.udp[name]
+}
+
 // ReloadPolicy fences fallback registration while a validated routing snapshot is published.
 func (r *PortableRuntime) ReloadPolicy(reload func(before func()) error) error {
 	f := r.fallbackFlows

@@ -86,10 +86,10 @@ func (s *Selector) selectSticky(f Flow) (candidateroute.Candidate, error) {
 		}
 	}
 	a, exists := st.entries[key]
-	snapshot := s.pool.Snapshot()
-	eligible := make([]string, 0, len(snapshot.Active))
-	for _, m := range snapshot.Active {
-		if c, ok := s.candidates[m.ID]; ok && (!f.UDP || m.UDPAvailable) && s.pool.Eligible(c) {
+	members := s.pool.ActiveMembers(f.UDP)
+	eligible := make([]string, 0, len(members))
+	for _, m := range members {
+		if c, ok := s.candidates[m.ID]; ok && s.pool.EligibleTransport(c, f.UDP) {
 			eligible = append(eligible, m.ID)
 		}
 	}

@@ -21,6 +21,9 @@ type udpProxyFixture struct {
 	Associations   atomic.Int64
 	Relayed        atomic.Int64
 	controlTimeout atomic.Int64
+	rejectTCP      atomic.Bool
+	rejectUDP      atomic.Bool
+	stunReplies    atomic.Bool
 	mu             sync.Mutex
 	stopped        bool
 	listener       net.Listener
@@ -54,6 +57,11 @@ func startUDPProxyFixture(t *testing.T) *udpProxyFixture {
 			n, addr, err := echo.ReadFrom(b)
 			if err != nil {
 				return
+			}
+			if f.stunReplies.Load() && n == 20 && binary.BigEndian.Uint32(b[4:8]) == 0x2112a442 {
+				binary.BigEndian.PutUint16(b, 0x0101)
+				binary.BigEndian.PutUint16(b[2:], 12)
+				n += copy(b[n:], []byte{0, 0x20, 0, 8, 0, 1, 0x2c, 0xbb, 0x5e, 0x12, 0xa4, 0x43})
 			}
 			_, _ = echo.WriteTo(b[:n], addr)
 		}
@@ -135,7 +143,7 @@ func (f *udpProxyFixture) serve(c net.Conn) {
 	}
 	switch request[1] {
 	case 1:
-		if address != f.EchoAddress {
+		if f.rejectTCP.Load() || address != f.EchoAddress {
 			return
 		}
 		upstream, err := net.DialTimeout("tcp4", f.EchoAddress, time.Second)
@@ -149,6 +157,9 @@ func (f *udpProxyFixture) serve(c net.Conn) {
 		go func() { _, _ = io.Copy(upstream, c); _ = upstream.Close() }()
 		_, _ = io.Copy(c, upstream)
 	case 3:
+		if f.rejectUDP.Load() {
+			return
+		}
 		relay, err := net.ListenPacket("udp4", "127.0.0.1:0")
 		if err != nil {
 			return

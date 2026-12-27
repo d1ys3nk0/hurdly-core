@@ -37,6 +37,8 @@ func recheck(ctx context.Context, p *pool.Pool, cfg pool.Config, bound []candida
 	if p == nil || cfg.SurveyTimeout <= 0 || cfg.Parallel < 1 || cfg.Parallel > 100 || health.ValidateProfile(cfg.Profile) != nil || (ref.Enabled && ref.Route == nil) {
 		return result, errors.New("invalid recovery configuration")
 	}
+	profile := cfg.Profile
+	profile.UDP = nil
 	candidateCtx, cancel := context.WithTimeout(ctx, cfg.SurveyTimeout)
 	defer cancel()
 	snap := p.Snapshot()
@@ -56,7 +58,7 @@ func recheck(ctx context.Context, p *pool.Pool, cfg pool.Config, bound []candida
 		go func() {
 			defer wg.Done()
 			for c := range jobs {
-				d, err := c.Evaluate(candidateCtx, cfg.Profile, monitor)
+				d, err := c.Evaluate(candidateCtx, profile, monitor)
 				results <- candidateResult{c.ID(), d, err}
 			}
 		}()
@@ -130,7 +132,7 @@ func recheck(ctx context.Context, p *pool.Pool, cfg pool.Config, bound []candida
 		refDone := make(chan refResult, 1)
 		if !cfg.Profile.DirectReference {
 			go func() {
-				d, e := new(health.Monitor).Evaluate(confirmCtx, ref.Route, cfg.Profile, 0)
+				d, e := new(health.Monitor).Evaluate(confirmCtx, ref.Route, profile, 0)
 				refDone <- refResult{d, e}
 			}()
 		}
@@ -154,11 +156,11 @@ func recheck(ctx context.Context, p *pool.Pool, cfg pool.Config, bound []candida
 					if cfg.Profile.DirectReference && active[c.ID()] {
 						pair = make(chan refResult, 1)
 						go func() {
-							d, e := new(health.Monitor).Evaluate(confirmCtx, ref.Route, cfg.Profile, 0)
+							d, e := new(health.Monitor).Evaluate(confirmCtx, ref.Route, profile, 0)
 							pair <- refResult{d, e}
 						}()
 					}
-					d, e := c.Evaluate(confirmCtx, cfg.Profile, monitor)
+					d, e := c.Evaluate(confirmCtx, profile, monitor)
 					v := candidateConfirmation{id: c.ID(), d: d, err: e}
 					if pair != nil {
 						rr := <-pair

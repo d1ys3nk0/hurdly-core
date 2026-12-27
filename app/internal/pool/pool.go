@@ -12,7 +12,6 @@ import (
 	"github.com/d1ys3nk0/hurdly-core/app/internal/candidateroute"
 	"github.com/d1ys3nk0/hurdly-core/app/internal/health"
 	"github.com/d1ys3nk0/hurdly-core/app/internal/source"
-	"github.com/sagernet/sing-box/adapter"
 )
 
 type State string
@@ -46,6 +45,9 @@ type Snapshot struct {
 	Generation      uint64
 	State           State
 	Active, Reserve []Member
+	UDPActive       []Member
+	UDPStatuses     []UDPStatus
+	UDPProviders    []UDPProviderStatus
 	Complete        bool
 	ProbeCompleted  time.Time
 	ProbeFailures   uint64
@@ -69,8 +71,12 @@ type Pool struct {
 	udpMu                              sync.Mutex
 	udpWG                              sync.WaitGroup
 	udpClosed                          bool
-	udpNext                            uint64
-	udpCancels                         map[uint64]context.CancelFunc
+	udpCancel                          context.CancelFunc
+	udpContext                         context.Context
+	udpInitial                         chan struct{}
+	udpStatuses                        map[string]UDPStatus
+	udpMembers                         []Member
+	udpProviders                       []UDPProviderStatus
 	routes                             map[string]*health.Route
 	profile                            health.Profile
 	history                            map[string][]time.Duration
@@ -91,6 +97,21 @@ func (p *Pool) Snapshot() Snapshot {
 	}
 	s.Active = append([]Member(nil), s.Active...)
 	s.Reserve = append([]Member(nil), s.Reserve...)
+	now := time.Now()
+	s.UDPActive = p.udpActiveLocked(now)
+	s.UDPStatuses = make([]UDPStatus, 0, len(p.udpStatuses))
+	for _, status := range p.udpStatuses {
+		s.UDPStatuses = append(s.UDPStatuses, status.at(now))
+	}
+	sort.Slice(s.UDPStatuses, func(i, j int) bool { return s.UDPStatuses[i].ID < s.UDPStatuses[j].ID })
+	s.UDPProviders = append([]UDPProviderStatus(nil), p.udpProviders...)
+	for _, group := range [][]Member{s.Active, s.Reserve} {
+		for i := range group {
+			if p.profile.UDP != nil {
+				group[i].UDPAvailable = p.udpStatuses[group[i].ID].eligible(now)
+			}
+		}
+	}
 	return s
 }
 func (p *Pool) publish(s Snapshot) {
@@ -268,28 +289,17 @@ func (p *Pool) surveyRound(ctx, udpCtx context.Context, c Config, bound []candid
 		candidates[i] = Candidate{Source: source.Candidate{ID: b.ID()}, Route: b.Route(), PreviouslyHealthy: c.PreviouslyHealthy[b.ID()]}
 		lookup[b.Route()] = b
 	}
-	err := p.survey(ctx, c, candidates, func(ctx context.Context, r *health.Route, profile health.Profile) (health.Decision, error) {
+	return p.surveyWithStart(ctx, c, candidates, func(ctx context.Context, r *health.Route, profile health.Profile) (health.Decision, error) {
 		profile.UDP = nil
 		return lookup[r].Evaluate(ctx, profile, &round.monitor)
-	})
-	if err != nil || c.Profile.UDP == nil {
-		return err
-	}
-	p.mu.RLock()
-	if p.running || !reflect.DeepEqual(p.profile, c.Profile) {
-		p.mu.RUnlock()
-		return nil
-	}
-	epoch := p.udpEpoch
-	p.mu.RUnlock()
-	for _, candidate := range bound {
-		candidate := candidate
-		p.launchUDP(udpCtx, c, candidate, epoch)
-	}
-	return nil
+	}, func(epoch uint64) { p.startUDP(udpCtx, c, bound, epoch) })
 }
 
 func (p *Pool) survey(ctx context.Context, c Config, candidates []Candidate, evaluate evaluator) error {
+	return p.surveyWithStart(ctx, c, candidates, evaluate, nil)
+}
+
+func (p *Pool) surveyWithStart(ctx context.Context, c Config, candidates []Candidate, evaluate evaluator, start func(uint64)) error {
 	c.Profile.Targets = append([]health.Target(nil), c.Profile.Targets...)
 	if c.Profile.UDP != nil {
 		udp := *c.Profile.UDP
@@ -312,10 +322,24 @@ func (p *Pool) survey(ctx context.Context, c Config, candidates []Candidate, eva
 		return errors.New("survey already running")
 	}
 	p.running = true
-	p.udpEpoch++
 	old := append(append([]Member(nil), p.snapshot.Active...), p.snapshot.Reserve...)
 	retained := map[string]Member{}
 	sameProfile := reflect.DeepEqual(p.profile, c.Profile)
+	sameUDP := reflect.DeepEqual(p.profile.UDP, c.Profile.UDP) && len(p.routes) == len(candidates)
+	if !isAutoUDP(c.Profile.UDP) {
+		sameUDP = sameUDP && p.profile.Rounds == c.Profile.Rounds && p.profile.Successes == c.Profile.Successes
+	}
+	for _, n := range candidates {
+		sameUDP = sameUDP && p.routes[n.Source.ID] == n.Route
+	}
+	if !sameUDP || !isAutoUDP(c.Profile.UDP) {
+		p.udpEpoch++
+		p.udpInitial = nil
+	}
+	if !sameUDP {
+		p.udpStatuses, p.udpMembers, p.udpProviders = nil, nil, nil
+	}
+	epoch := p.udpEpoch
 	if !sameProfile {
 		// Invalidate prior eligibility before starting any new probe.
 		p.snapshot = Snapshot{Generation: p.snapshot.Generation + 1, State: Waiting}
@@ -390,6 +414,9 @@ func (p *Pool) survey(ctx context.Context, c Config, candidates []Candidate, eva
 		p.publish(s)
 	}
 	publish(false)
+	if start != nil {
+		start(epoch)
+	}
 
 	// Probes may complete immediately. Expose the retained set before starting them.
 	var wg sync.WaitGroup
@@ -468,71 +495,4 @@ func probeCounts(d health.Decision) (successes, attempts int) {
 		}
 	}
 	return
-}
-
-// qualifyUDP publishes separately from TCP admission; a stale result cannot
-// authorize a member in a newer survey or a different candidate generation.
-func (p *Pool) qualifyUDP(parent context.Context, c Config, candidate candidateroute.Candidate, epoch uint64) {
-	ctx, cancel := context.WithTimeout(parent, c.SurveyTimeout)
-	defer cancel()
-	successes := 0
-	err := candidate.WithOutbound(func(_ adapter.Outbound) {
-		for i := 0; i < c.Profile.Rounds && ctx.Err() == nil; i++ {
-			probe := c.Profile.UDP
-			if candidate.Route().UDP(ctx, probe.Address, []byte(probe.Request), []byte(probe.Expected), probe.Timeout) == nil {
-				successes++
-			}
-		}
-	})
-	if err != nil || ctx.Err() != nil || successes < c.Profile.Successes {
-		return
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.running || p.udpEpoch != epoch || !reflect.DeepEqual(p.profile, c.Profile) || p.routes[candidate.ID()] != candidate.Route() || !candidate.Open() {
-		return
-	}
-	for _, members := range [][]Member{p.snapshot.Active, p.snapshot.Reserve} {
-		for i := range members {
-			if members[i].ID == candidate.ID() {
-				members[i].UDPAvailable = true
-				p.snapshot.Generation++
-				return
-			}
-		}
-	}
-}
-
-// CloseUDP prevents further probe registration, cancels and joins all probes.
-// Call before closing the candidate batch. It is safe to call more than once.
-func (p *Pool) CloseUDP() {
-	p.udpMu.Lock()
-	p.udpClosed = true
-	for _, cancel := range p.udpCancels {
-		cancel()
-	}
-	p.udpMu.Unlock()
-	p.udpWG.Wait()
-}
-
-func (p *Pool) launchUDP(parent context.Context, c Config, candidate candidateroute.Candidate, epoch uint64) {
-	p.udpMu.Lock()
-	if p.udpClosed {
-		p.udpMu.Unlock()
-		return
-	}
-	ctx, cancel := context.WithCancel(parent)
-	p.udpNext++
-	id := p.udpNext
-	if p.udpCancels == nil {
-		p.udpCancels = make(map[uint64]context.CancelFunc)
-	}
-	p.udpCancels[id] = cancel
-	p.udpWG.Add(1)
-	p.udpMu.Unlock()
-	go func() {
-		defer p.udpWG.Done()
-		defer func() { p.udpMu.Lock(); delete(p.udpCancels, id); p.udpMu.Unlock(); cancel() }()
-		p.qualifyUDP(ctx, c, candidate, epoch)
-	}()
 }

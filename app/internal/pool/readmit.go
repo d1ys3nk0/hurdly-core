@@ -41,17 +41,11 @@ func (p *Pool) Readmit(ctx context.Context, c Config, candidate candidateroute.C
 		return errors.New("pool already full")
 	}
 	p.running = true
-	epoch := p.udpEpoch
 	p.mu.Unlock()
-	parent := ctx
-	admitted := false
 	defer func() {
 		p.mu.Lock()
 		p.running = false
 		p.mu.Unlock()
-		if admitted && c.Profile.UDP != nil {
-			p.launchUDP(parent, c, candidate, epoch)
-		}
 	}()
 	ctx, cancel := context.WithTimeout(ctx, c.SurveyTimeout)
 	defer cancel()
@@ -102,6 +96,5 @@ func (p *Pool) Readmit(ctx context.Context, c Config, candidate candidateroute.C
 		p.snapshot.State = Degraded
 	}
 	p.snapshot.Generation++
-	admitted = true
 	return nil
 }

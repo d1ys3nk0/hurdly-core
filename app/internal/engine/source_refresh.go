@@ -44,9 +44,13 @@ func (r *PortableRuntime) prepareWithSourceState(ctx context.Context, c *config.
 			return ctx.Err()
 		}
 		r.mu.RLock()
-		defer r.mu.RUnlock()
-		for _, p := range r.pools {
-			if len(p.pool.Snapshot().Active) == 0 {
+		pools := r.pools
+		r.mu.RUnlock()
+		for _, p := range pools {
+			wait, cancel := context.WithTimeout(ctx, p.cfg.SurveyTimeout)
+			qualified := p.pool.WaitForQualification(wait)
+			cancel()
+			if !qualified {
 				qualificationFailed = true
 				return errors.New("initial pool has no qualified members")
 			}
@@ -72,6 +76,23 @@ func (r *PortableRuntime) prepareWithSourceState(ctx context.Context, c *config.
 	}
 }
 
+func (p *runtimePool) surveyForPublication(ctx, lifetime context.Context) error {
+	err := p.pool.SurveyWithUDPContext(ctx, lifetime, p.cfg, p.candidates)
+	if err != nil {
+		// A timed out TCP survey may still have a separately qualified UDP route.
+		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil && len(p.pool.ActiveMembers(true)) > 0 {
+			return nil
+		}
+		return err
+	}
+	wait, cancel := context.WithTimeout(ctx, p.cfg.SurveyTimeout)
+	defer cancel()
+	if !p.pool.WaitForQualification(wait) {
+		return errors.New("replacement pool has no qualified members")
+	}
+	return nil
+}
+
 // restorePriorGeneration only replaces startup's partial generation after every
 // pool in the prior inventory passes a fresh survey.
 func (r *PortableRuntime) restorePriorGeneration(ctx context.Context, c *config.Config, registry *selectorRegistry, nodes []source.Candidate) {
@@ -91,7 +112,7 @@ func (r *PortableRuntime) restorePriorGeneration(ctx context.Context, c *config.
 		}
 	}()
 	for _, p := range prepared {
-		if p.pool.SurveyWithUDPContext(ctx, genCtx, p.cfg, p.candidates) != nil || len(p.pool.Snapshot().Active) == 0 {
+		if p.surveyForPublication(ctx, genCtx) != nil {
 			return
 		}
 	}
@@ -223,7 +244,8 @@ func (r *PortableRuntime) RefreshSources(ctx context.Context) (result error) {
 			// A partially qualified startup generation can be live even if
 			// startup retained a different inventory on disk.
 			for _, p := range r.pools {
-				if len(p.pool.Snapshot().Active) == 0 {
+				snapshot := p.pool.Snapshot()
+				if len(snapshot.Active) == 0 && len(snapshot.UDPActive) == 0 {
 					ready = false
 					break
 				}
@@ -244,11 +266,8 @@ func (r *PortableRuntime) RefreshSources(ctx context.Context) (result error) {
 			return prepareErr
 		}
 		for _, p := range prepared {
-			if prepareErr = p.pool.SurveyWithUDPContext(operation, generationCtx, p.cfg, p.candidates); prepareErr != nil {
+			if prepareErr = p.surveyForPublication(operation, generationCtx); prepareErr != nil {
 				return prepareErr
-			}
-			if len(p.pool.Snapshot().Active) == 0 {
-				return errors.New("replacement pool has no qualified members")
 			}
 		}
 		r.mu.Lock()

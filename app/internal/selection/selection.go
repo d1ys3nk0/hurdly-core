@@ -28,6 +28,8 @@ type Selector struct {
 	loads         map[string]uint64
 	credits       map[string]int64
 	sticky        stickyState
+	udp           *Selector
+	udpTransport  bool
 }
 
 // New binds selection to the same candidate routes and pool used for qualification.
@@ -47,6 +49,7 @@ func New(mode string, p *pool.Pool, candidates []candidateroute.Candidate) (*Sel
 		}
 		s.candidates[c.ID()] = c
 	}
+	s.udp = &Selector{mode: mode, udpTransport: true, pool: p, candidates: s.candidates, loads: make(map[string]uint64)}
 	if mode == "fastest" {
 		p.SetRankingIncumbent("")
 	}
@@ -77,10 +80,10 @@ func (s *Selector) Select() (candidateroute.Candidate, error) {
 }
 
 func (s *Selector) selectLocked(udp bool) (candidateroute.Candidate, error) {
-	snapshot := s.pool.Snapshot()
+	snapshot := pool.Snapshot{Active: s.pool.ActiveMembers(udp)}
 	active := snapshot.Active[:0]
 	for _, member := range snapshot.Active {
-		if candidate, ok := s.candidates[member.ID]; ok && (!udp || member.UDPAvailable) && s.pool.Eligible(candidate) {
+		if candidate, ok := s.candidates[member.ID]; ok && s.pool.EligibleTransport(candidate, udp) {
 			active = append(active, member)
 		}
 	}
@@ -102,6 +105,9 @@ func (s *Selector) Acquire() (candidateroute.Candidate, func(), error) {
 }
 
 func (s *Selector) AcquireFlow(flow Flow) (candidateroute.Candidate, func(), error) {
+	if flow.UDP && s.udp != nil && s.mode != "sticky" {
+		return s.udp.AcquireFlow(flow)
+	}
 	s.mu.Lock()
 	var c candidateroute.Candidate
 	var err error
@@ -175,7 +181,7 @@ func (s *Selector) selectID(snapshot pool.Snapshot) (string, error) {
 				best = m
 			}
 		}
-		if s.pool.DynamicRanking() {
+		if !s.udpTransport && s.pool.DynamicRanking() {
 			for _, current := range snapshot.Active {
 				if current.ID == s.current && current.Median > 0 {
 					if !pool.ChallengerWins(best.Median, current.Median, s.pool.DynamicRankingSwitchThresholdPercent()) {
@@ -219,6 +225,9 @@ func (s *Selector) Pin(ctx context.Context, id string) error {
 	if err := proof.Commit(func() { s.current = id }); err != nil {
 		return ErrUnavailable
 	}
+	s.udp.mu.Lock()
+	s.udp.current = id
+	s.udp.mu.Unlock()
 	return nil
 }
 
@@ -336,8 +345,11 @@ func (s *Selector) InheritState(old *Selector) error {
 		s.current = current
 		s.switches = switches
 	}
-	if mode == "fastest" {
+	if mode == "fastest" && s.udp != nil {
 		s.pool.RestoreRankingIncumbent(current)
+	}
+	if s.udp != nil && old.udp != nil {
+		return s.udp.InheritState(old.udp)
 	}
 	return nil
 }
