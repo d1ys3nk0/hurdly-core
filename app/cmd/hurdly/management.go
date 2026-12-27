@@ -20,6 +20,7 @@ import (
 	"github.com/d1ys3nk0/hurdly-core/app/internal/engine"
 	"github.com/d1ys3nk0/hurdly-core/app/internal/management"
 	"github.com/d1ys3nk0/hurdly-core/app/internal/policyexport"
+	"github.com/d1ys3nk0/hurdly-core/app/internal/policygate"
 	"github.com/d1ys3nk0/hurdly-core/app/internal/pool"
 	"github.com/d1ys3nk0/hurdly-core/app/internal/routing"
 	"github.com/d1ys3nk0/hurdly-core/app/internal/watchdog"
@@ -33,6 +34,7 @@ type managedRuntime struct {
 	mu           sync.Mutex
 	cfg          *config.Config
 	router       *routing.Dispatcher
+	gate         *policygate.Gate
 	hub          *management.Hub
 	observed     map[routing.Decision]string
 	observedMu   sync.Mutex
@@ -40,6 +42,9 @@ type managedRuntime struct {
 }
 
 func (m *managedRuntime) Decide(inbound, destination string) routing.Decision {
+	if m.gate != nil {
+		return m.gate.Decide(inbound, destination)
+	}
 	return m.router.Decide(inbound, destination)
 }
 func (m *managedRuntime) Snapshot(context.Context) (management.Snapshot, error) {
@@ -96,6 +101,9 @@ func (m *managedRuntime) Snapshot(context.Context) (management.Snapshot, error) 
 func (m *managedRuntime) ActivePolicy(context.Context) (management.ActivePolicy, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if !m.gate.Ready() {
+		return management.ActivePolicy{}, management.ErrUnavailable
+	}
 	c, generation := m.router.ActiveConfig()
 	snapshot, err := policyexport.Export(&c)
 	if err != nil {
@@ -240,21 +248,26 @@ func (m *managedRuntime) Diagnose(_ context.Context, r management.DiagnosticRequ
 	}
 	return management.Diagnostic{Inbound: d.Inbound, Route: d.Action, Reason: d.Rule, ObservedExit: id, Reachability: "unknown"}, nil
 }
-func (m *managedRuntime) UpdateOverrides(_ context.Context, update management.OverrideUpdate) error {
+func (m *managedRuntime) UpdateOverrides(ctx context.Context, update management.OverrideUpdate) error {
 	if m.overridePath == "" {
 		return management.ErrUnavailable
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := m.runtime.ReloadPolicy(func(before func()) error {
-		return m.router.UpdateBeforePublish(update.Policy, update.Rules, before)
+		return m.router.UpdateWithPublish(update.Policy, update.Rules, before, m.gate.Publisher(ctx))
 	}); err != nil {
 		return err
 	}
 	m.hub.Publish()
 	return nil
 }
-func (m *managedRuntime) Reload(context.Context) error {
+func (m *managedRuntime) Reload(ctx context.Context) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.gate.Ready() {
+		return management.ErrUnavailable
+	}
 	next, err := config.Load(m.path)
 	if err != nil {
 		return err
@@ -262,15 +275,16 @@ func (m *managedRuntime) Reload(context.Context) error {
 	if err = engine.ValidatePortable(next); err != nil {
 		return err
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	if reflect.DeepEqual(m.cfg, next) {
+		return nil
+	}
 	oldCopy, newCopy := *m.cfg, *next
 	oldCopy.Policies = nil
 	newCopy.Policies = nil
 	if !reflect.DeepEqual(oldCopy, newCopy) {
 		return errors.New("reload supports policy changes only")
 	}
-	if err := m.runtime.ReloadPolicy(func(before func()) error { return m.router.ReloadBeforePublish(next, before) }); err != nil {
+	if err := m.runtime.ReloadPolicy(func(before func()) error { return m.router.ReloadWithPublish(next, before, m.gate.Publisher(ctx)) }); err != nil {
 		return err
 	}
 	m.cfg = next
@@ -350,6 +364,10 @@ func (m *managedRuntime) withScrape(next http.Handler, token string) http.Handle
 }
 
 func startManaged(ctx context.Context, path string, c *config.Config) (*engine.PortableRuntime, func(), error) {
+	return startManagedWithEnforcement(ctx, path, c, nil)
+}
+
+func startManagedWithEnforcement(ctx context.Context, path string, c *config.Config, peer policygate.Peer) (*engine.PortableRuntime, func(), error) {
 	address, token, err := controlSettings()
 	if err != nil {
 		return nil, nil, err
@@ -391,7 +409,7 @@ func startManaged(ctx context.Context, path string, c *config.Config) (*engine.P
 	}
 	hub, _ := management.NewHub(16, 16)
 	m := &managedRuntime{cfg: c, path: path, hub: hub, router: router, overridePath: os.Getenv("HURDLY_OVERRIDES_FILE"), observed: make(map[routing.Decision]string)}
-	runtime, err := engine.StartPortableRuntime(ctx, c, engine.PortableOptions{Decider: m, OnStateChange: hub.Publish, OnSelected: func(d routing.Decision, id string) {
+	runtime, gate, err := policygate.StartRuntime(ctx, c, engine.PortableOptions{Decider: m, OnStateChange: hub.Publish, OnSelected: func(d routing.Decision, id string) {
 		m.observedMu.Lock()
 		if len(m.observed) >= 256 {
 			m.observed = make(map[routing.Decision]string)
@@ -399,15 +417,21 @@ func startManaged(ctx context.Context, path string, c *config.Config) (*engine.P
 		m.observed[d] = id
 		m.observedMu.Unlock()
 		hub.Publish()
-	}})
+	}}, router, peer)
 	if err != nil {
 		listener.Close()
 		return nil, nil, err
 	}
-	m.runtime = runtime
+	m.runtime, m.gate = runtime, gate
+	closeGate := func() error {
+		if gate != nil {
+			return gate.Close()
+		}
+		return nil
+	}
 	handler, err := management.HandlerWithEvents(token, eventsToken, m, hub)
 	if err != nil {
-		runtime.Close()
+		err = errors.Join(err, closeGate(), runtime.Close())
 		listener.Close()
 		return nil, nil, err
 	}
@@ -416,7 +440,7 @@ func startManaged(ctx context.Context, path string, c *config.Config) (*engine.P
 	}
 	if startHook != "" {
 		if err := (management.Hook{Executable: startHook, Timeout: 5 * time.Second}).Run(ctx); err != nil {
-			runtime.Close()
+			err = errors.Join(err, closeGate(), runtime.Close())
 			listener.Close()
 			return nil, nil, err
 		}
@@ -447,6 +471,9 @@ func startManaged(ctx context.Context, path string, c *config.Config) (*engine.P
 		cancelWatch()
 		server.Close()
 		<-watchDone
+		if err := closeGate(); err != nil {
+			fmt.Fprintln(os.Stderr, "warning: enforcement epoch revocation failed")
+		}
 		if stopHook != "" {
 			if err := (management.Hook{Executable: stopHook, Timeout: 5 * time.Second}).Run(context.Background()); err != nil {
 				fmt.Fprintln(os.Stderr, "warning: lifecycle hook failed")

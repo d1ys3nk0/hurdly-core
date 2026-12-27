@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/d1ys3nk0/hurdly-core/app/internal/config"
+	"github.com/d1ys3nk0/hurdly-core/app/internal/engine"
 	"github.com/d1ys3nk0/hurdly-core/app/internal/policyexport"
 	"github.com/d1ys3nk0/hurdly-core/app/internal/routing"
 )
@@ -69,8 +70,32 @@ type Gate struct {
 	stopped bool
 }
 
-func New(peer Peer, router *routing.Dispatcher) *Gate {
-	return &Gate{peer: peer, router: router}
+// StartRuntime starts a portable runtime and commits its initial effective policy.
+func StartRuntime(ctx context.Context, c *config.Config, options engine.PortableOptions, router *routing.Dispatcher, peer Peer) (*engine.PortableRuntime, *Gate, error) {
+	if peer == nil {
+		instance, err := engine.StartPortableRuntime(ctx, c, options)
+		return instance, nil, err
+	}
+	g := &Gate{peer: peer, router: router}
+	options.Decider = g
+	var instance *engine.PortableRuntime
+	err := g.start(ctx, func() error {
+		var startErr error
+		instance, startErr = engine.StartPortableRuntime(ctx, c, options)
+		return startErr
+	})
+	if err != nil {
+		if instance != nil {
+			err = errors.Join(err, instance.Close())
+		}
+		return nil, nil, err
+	}
+	return instance, g, nil
+}
+
+// Ready reports whether routing can use a successfully committed transaction.
+func (g *Gate) Ready() bool {
+	return g == nil || g.open.Load() != nil
 }
 
 func (g *Gate) Decide(inbound, destination string) routing.Decision {
@@ -83,7 +108,7 @@ func (g *Gate) Decide(inbound, destination string) routing.Decision {
 	return routing.Decision{Action: "block", Rule: "policy_enforcement", Inbound: inbound, Destination: destination}
 }
 
-func (g *Gate) Start(ctx context.Context, install func() error) error {
+func (g *Gate) start(ctx context.Context, install func() error) error {
 	c, _ := g.router.ActiveConfig()
 	g.mu.Lock()
 	defer g.mu.Unlock()

@@ -34,16 +34,8 @@ func StartWithEnforcement(ctx context.Context, c *Config, peer EnforcementPeer, 
 	if err != nil {
 		return nil, err
 	}
-	gate := policygate.New(peer, router)
-	var instance *engine.PortableRuntime
-	err = gate.Start(ctx, func() error {
-		instance, err = engine.StartPortableRuntime(ctx, c.value, engine.PortableOptions{Decider: gate})
-		return err
-	})
+	instance, gate, err := policygate.StartRuntime(ctx, c.value, engine.PortableOptions{}, router, peer)
 	if err != nil {
-		if instance != nil {
-			err = errors.Join(err, instance.Close())
-		}
 		return nil, err
 	}
 	return &Runtime{value: instance, gate: gate, router: router, config: c}, nil
@@ -71,8 +63,14 @@ func (r *Runtime) ReloadPolicy(ctx context.Context, next *Config) error {
 	if r.gate == nil {
 		return errors.New("enforcement peer is required")
 	}
+	if !r.gate.Ready() {
+		return errors.New("enforcement requires recovery on restart")
+	}
 	if err := Validate(next); err != nil {
 		return err
+	}
+	if reflect.DeepEqual(r.config.value, next.value) {
+		return nil
 	}
 	oldCopy, newCopy := *r.config.value, *next.value
 	oldCopy.Policies = nil
