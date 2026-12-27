@@ -2,6 +2,7 @@ package engine_test
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -9,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -56,8 +58,22 @@ func TestPortableHTTPSourceRestriction(t *testing.T) {
 				}
 				defer gateway.Close()
 
+				assertDenied := func() {
+					t.Helper()
+					if count := requests.Load(); count != 0 {
+						t.Errorf("denied request reached the target %d times", count)
+					}
+					if count := gateway.BlockedReasons()["source_denied"]; count != 1 {
+						t.Errorf("source denial count = %d, want 1", count)
+					}
+				}
 				conn, err := net.DialTimeout("tcp", address, 3*time.Second)
 				if err != nil {
+					// The peer can reset the connection before DialTimeout returns.
+					if !tc.allow && errors.Is(err, syscall.ECONNRESET) {
+						assertDenied()
+						return
+					}
 					t.Fatal(err)
 				}
 				defer conn.Close()
@@ -84,12 +100,7 @@ func TestPortableHTTPSourceRestriction(t *testing.T) {
 					if len(data) != 0 {
 						t.Errorf("denied connection received proxy response %q", data)
 					}
-					if count := requests.Load(); count != 0 {
-						t.Errorf("denied request reached the target %d times", count)
-					}
-					if count := gateway.BlockedReasons()["source_denied"]; count != 1 {
-						t.Errorf("source denial count = %d, want 1", count)
-					}
+					assertDenied()
 					return
 				}
 				if writeErr != nil {
