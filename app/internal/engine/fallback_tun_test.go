@@ -17,7 +17,7 @@ import (
 	"github.com/d1ys3nk0/hurdly-core/app/internal/engine"
 )
 
-func TestKillSwitchTUNCapture(t *testing.T) {
+func TestFallbackTUNCapture(t *testing.T) {
 	peer := os.Getenv("HURDLY_TUN_CAPTURE_TARGET")
 	if peer == "" {
 		t.Skip("isolated TUN gateway only")
@@ -77,9 +77,13 @@ func TestKillSwitchTUNCapture(t *testing.T) {
 			}
 		}
 	}()
-	for _, action := range []string{"proxy", "block", "direct"} {
+	for _, action := range []string{"proxy", "block", "direct", "fallback"} {
 		t.Run(action, func(t *testing.T) {
-			cfg := &config.Config{Policies: []config.Policy{{Name: "p", DefaultAction: action}}, Listeners: []config.Listener{{Name: "tun", Type: "tun", Pool: "missing", Policy: "p", UDP: true, TUNAddress: []string{"172.30.0.1/30"}, TUNRoutes: []string{peer + "/32"}}}}
+			policy := config.Policy{Name: "p", DefaultAction: action}
+			if action == "fallback" {
+				policy.DefaultAction, policy.Fallback = "proxy", "direct"
+			}
+			cfg := &config.Config{Policies: []config.Policy{policy}, Listeners: []config.Listener{{Name: "tun", Type: "tun", Pool: "missing", Policy: "p", UDP: true, TUNAddress: []string{"172.30.0.1/30"}, TUNRoutes: []string{peer + "/32"}}}}
 			instance, e := engine.StartPortable(context.Background(), cfg, nil)
 			if e != nil {
 				t.Fatal(e)
@@ -113,7 +117,7 @@ func TestKillSwitchTUNCapture(t *testing.T) {
 			if dropped.Load() != 0 {
 				t.Fatal("capture queue overflow")
 			}
-			if found != (action == "direct") {
+			if found != (action == "direct" || action == "fallback") {
 				t.Fatalf("marker captured=%v for %s", found, action)
 			}
 		})
