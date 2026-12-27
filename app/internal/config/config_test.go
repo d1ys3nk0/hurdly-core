@@ -1,6 +1,7 @@
 package config_test
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -186,6 +187,34 @@ func TestUDPTimeoutValidation(t *testing.T) {
 		l := config.Listener{Type: tc.kind, UDP: tc.udp, UDPTimeoutSeconds: tc.timeout}
 		if err := l.ValidateUDPRelay(); (err == nil) != tc.valid {
 			t.Fatalf("%+v: %v", tc, err)
+		}
+	}
+}
+
+func TestResilientGatewayLimits(t *testing.T) {
+	path := filepath.Join("..", "..", "examples", "resilient.json")
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := cfg.Pools[0]
+	for _, change := range []func(*config.Pool){
+		func(p *config.Pool) { p.ActiveLimit = 4097 },
+		func(p *config.Pool) { p.ProbeParallelism = 101 },
+		func(p *config.Pool) { p.SurveyTimeoutSeconds = -1 },
+	} {
+		cfg.Pools[0] = original
+		change(&cfg.Pools[0])
+		data, err := json.Marshal(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bad := filepath.Join(t.TempDir(), "invalid.json")
+		if err := os.WriteFile(bad, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := config.Load(bad); err == nil || !strings.Contains(err.Error(), "survey limits") {
+			t.Errorf("expected invalid survey limits, got %v", err)
 		}
 	}
 }

@@ -19,3 +19,9 @@ Health profiles support at most 100 rounds and 100 targets. Measurement reuse re
 A health profile may opt into `any_required`, which counts a round as successful when any required target passes. `direct_reference` permits independent checks over the host network for recovery only. This reference never handles client traffic. `dynamic_ranking` updates the fastest strategy using recent successful transfer times. These fields default to false.
 
 When `direct_reference` is enabled, three consecutive complete failures confirmed by a healthy reference trigger a fresh survey of all candidates. When providers also fail, recovery continues checking without assuming that every candidate is broken.
+
+## Pool capacity and checks
+
+See [the resilient gateway example](../examples/resilient.json). Replace the reserved example hostnames and mount your subscription before running it. Enabling `direct_reference` sends health probes to the configured endpoints outside the proxy. Use only endpoints approved for direct monitoring.
+
+Each pool accepts `active_limit` (default 5, maximum 4096), `probe_parallelism` (default 4, maximum 100) and `survey_timeout_seconds` (default 900, maximum 86400). Zero selects the default. Allow enough time for the configured number of candidates, targets and rounds. One eligible active server is sufficient to continue forwarding. Use the [management gauges](management.md) to track spare capacity.

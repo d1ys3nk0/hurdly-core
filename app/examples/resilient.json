@@ -1,0 +1,22 @@
+{
+  "sources": [{"name": "nodes", "path": "secrets/nodes.json", "skip_invalid": true}],
+  "health_profiles": [{
+    "name": "transfer", "rounds": 3, "successes": 2,
+    "any_required": true, "direct_reference": true, "dynamic_ranking": true,
+    "targets": [
+      {"url": "https://first.example/test", "bytes": 32768},
+      {"url": "https://second.example/test", "bytes": 32768, "status": 206,
+       "range": "bytes=0-32767", "content_range": "bytes 0-32767/65536"}
+    ]
+  }],
+  "pools": [{
+    "name": "gateway", "sources": ["nodes"], "health_profile": "transfer",
+    "strategy": "fastest", "active_limit": 5, "probe_parallelism": 4,
+    "survey_timeout_seconds": 120
+  }],
+  "policies": [{"name": "proxy", "kill_switch": true}],
+  "listeners": [
+    {"name": "http", "type": "http", "listen": "127.0.0.1:8080", "pool": "gateway", "policy": "proxy", "allowed_sources": ["127.0.0.0/8"]},
+    {"name": "socks", "type": "socks5", "listen": "127.0.0.1:1080", "pool": "gateway", "policy": "proxy", "allowed_sources": ["127.0.0.0/8"]}
+  ]
+}

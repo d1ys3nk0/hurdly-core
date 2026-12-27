@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"os"
@@ -278,7 +279,12 @@ func buildCandidateGeneration(ctx context.Context, c *config.Config, nodes []sou
 			return nil, nil, nil, errors.New("candidate generation unavailable")
 		}
 		p := new(pool.Pool)
-		cfg := pool.Config{Minimum: 1, ActiveLimit: 5, Parallel: 4, SurveyTimeout: 15 * time.Minute, Profile: hp.Profile()}
+		cfg := pool.Config{
+			Minimum: 1, ActiveLimit: cmp.Or(pc.ActiveLimit, 5),
+			Parallel:      cmp.Or(pc.ProbeParallelism, 4),
+			SurveyTimeout: time.Duration(cmp.Or(pc.SurveyTimeoutSeconds, 900)) * time.Second,
+			Profile:       hp.Profile(),
+		}
 		mode := pc.Strategy
 		if mode == "" {
 			mode = "failover"

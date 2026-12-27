@@ -79,14 +79,17 @@ func (h HealthProfile) Profile() health.Profile {
 }
 
 type Pool struct {
-	Name             string   `json:"name"`
-	Sources          []string `json:"sources"`
-	HealthProfile    string   `json:"health_profile"`
-	Affinity         string   `json:"affinity,omitempty"`
-	Strategy         string   `json:"strategy,omitempty"`
-	StickyStrict     bool     `json:"sticky_strict,omitempty"`
-	StickyTTLSeconds int      `json:"sticky_ttl_seconds,omitempty"`
-	StickyMaxEntries int      `json:"sticky_max_entries,omitempty"`
+	ActiveLimit          int      `json:"active_limit,omitempty"`
+	ProbeParallelism     int      `json:"probe_parallelism,omitempty"`
+	SurveyTimeoutSeconds int      `json:"survey_timeout_seconds,omitempty"`
+	Name                 string   `json:"name"`
+	Sources              []string `json:"sources"`
+	HealthProfile        string   `json:"health_profile"`
+	Affinity             string   `json:"affinity,omitempty"`
+	Strategy             string   `json:"strategy,omitempty"`
+	StickyStrict         bool     `json:"sticky_strict,omitempty"`
+	StickyTTLSeconds     int      `json:"sticky_ttl_seconds,omitempty"`
+	StickyMaxEntries     int      `json:"sticky_max_entries,omitempty"`
 }
 type Rule struct {
 	Name         string `json:"name,omitempty"`
@@ -312,6 +315,9 @@ func (c *Config) validate() error {
 		case "", "failover", "fastest", "round-robin", "manual", "least-connections", "weighted", "sticky":
 		default:
 			return fmt.Errorf("pools[%d]: invalid strategy", i)
+		}
+		if p.ActiveLimit < 0 || p.ActiveLimit > 4096 || p.ProbeParallelism < 0 || p.ProbeParallelism > 100 || p.SurveyTimeoutSeconds < 0 || p.SurveyTimeoutSeconds > 86400 {
+			return fmt.Errorf("pools[%d]: invalid survey limits", i)
 		}
 		if p.StickyTTLSeconds < 0 || p.StickyTTLSeconds > 86400 || p.StickyMaxEntries < 0 || p.StickyMaxEntries > 100000 {
 			return fmt.Errorf("pools[%d]: invalid sticky limits", i)
