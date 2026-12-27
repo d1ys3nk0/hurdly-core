@@ -59,7 +59,11 @@ func NewDispatcher(c *config.Config, statePath string) (*Dispatcher, error) {
 	} else if !os.IsNotExist(err) {
 		return nil, fmt.Errorf("read routing state: %w", err)
 	}
-	r, err := d.compile(d.overrides)
+	effective, err := effectiveConfig(d.base, d.overrides)
+	if err != nil {
+		return nil, err
+	}
+	r, err := New(&effective)
 	if err != nil {
 		return nil, err
 	}
@@ -69,9 +73,8 @@ func NewDispatcher(c *config.Config, statePath string) (*Dispatcher, error) {
 	return d, nil
 }
 
-func (d *Dispatcher) compile(overrides map[string][]config.Rule) (*Router, error) {
-	c := d.base
-	c.Policies = append([]config.Policy(nil), d.base.Policies...)
+func effectiveConfig(c config.Config, overrides map[string][]config.Rule) (config.Config, error) {
+	c.Policies = append([]config.Policy(nil), c.Policies...)
 	found := make(map[string]bool)
 	for i := range c.Policies {
 		p := &c.Policies[i]
@@ -80,10 +83,10 @@ func (d *Dispatcher) compile(overrides map[string][]config.Rule) (*Router, error
 	}
 	for name := range overrides {
 		if !found[name] {
-			return nil, errors.New("unknown policy")
+			return config.Config{}, errors.New("unknown policy")
 		}
 	}
-	return New(&c)
+	return c, nil
 }
 
 func (d *Dispatcher) Decide(inbound, destination string) Decision {
@@ -98,6 +101,14 @@ func (d *Dispatcher) Update(policy string, rules []config.Rule) error {
 
 // UpdateBeforePublish invokes before after validation and persistence, before publication.
 func (d *Dispatcher) UpdateBeforePublish(policy string, rules []config.Rule, before func()) error {
+	return d.UpdateWithPublish(policy, rules, before, nil)
+}
+
+// Publish wraps installation of a validated immutable routing snapshot.
+type Publish func(*config.Config, func() error) error
+
+// UpdateWithPublish coordinates persistence and routing publication.
+func (d *Dispatcher) UpdateWithPublish(policy string, rules []config.Rule, before func(), publish Publish) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	next := make(map[string][]config.Rule, len(d.overrides)+1)
@@ -119,7 +130,11 @@ func (d *Dispatcher) UpdateBeforePublish(policy string, rules []config.Rule, bef
 	if !known {
 		return errors.New("unknown policy")
 	}
-	snapshot, err := d.compile(next)
+	candidate, err := effectiveConfig(d.base, next)
+	if err != nil {
+		return err
+	}
+	snapshot, err := New(&candidate)
 	if err != nil {
 		return err
 	}
@@ -131,19 +146,58 @@ func (d *Dispatcher) UpdateBeforePublish(policy string, rules []config.Rule, bef
 	if len(data) > 1<<20 {
 		return errors.New("routing state too large")
 	}
-	if d.path != "" {
-		if err := writeState(d.path, data); err != nil {
+	var oldData []byte
+	var missing bool
+	if d.path != "" && publish != nil {
+		oldData, err = os.ReadFile(d.path)
+		missing = errors.Is(err, os.ErrNotExist)
+		if err != nil && !missing {
 			return err
 		}
 	}
+	old := d.current.Load()
+	installed := false
+	err = publishPolicy(publish, &candidate, func() error {
+		if d.path != "" {
+			if err := writeState(d.path, data); err != nil {
+				return err
+			}
+		}
+		d.install(snapshot, before)
+		installed = true
+		return nil
+	})
+	if err != nil {
+		if installed {
+			d.current.Store(old)
+			if d.path != "" {
+				if missing {
+					err = errors.Join(err, os.Remove(d.path))
+				} else {
+					err = errors.Join(err, writeState(d.path, oldData))
+				}
+			}
+		}
+		return err
+	}
+	d.overrides = next
+	d.generation = snapshot.generation
+	return nil
+}
+
+func publishPolicy(publish Publish, candidate *config.Config, install func() error) error {
+	if publish != nil {
+		return publish(candidate, install)
+	}
+	return install()
+}
+
+func (d *Dispatcher) install(snapshot *Router, before func()) {
 	if before != nil {
 		before()
 	}
-	d.overrides = next
-	d.generation++
-	snapshot.generation = d.generation
+	snapshot.generation = d.generation + 1
 	d.current.Store(snapshot)
-	return nil
 }
 
 func writeState(path string, data []byte) error {
@@ -173,6 +227,11 @@ func (d *Dispatcher) Reload(c *config.Config) error { return d.ReloadBeforePubli
 
 // ReloadBeforePublish invokes before only after validation and before publishing the new snapshot.
 func (d *Dispatcher) ReloadBeforePublish(c *config.Config, before func()) error {
+	return d.ReloadWithPublish(c, before, nil)
+}
+
+// ReloadWithPublish coordinates validation and routing publication.
+func (d *Dispatcher) ReloadWithPublish(c *config.Config, before func(), publish Publish) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	raw, err := json.Marshal(c)
@@ -183,19 +242,25 @@ func (d *Dispatcher) ReloadBeforePublish(c *config.Config, before func()) error 
 	if err = json.Unmarshal(raw, &next); err != nil {
 		return err
 	}
-	old := d.base
-	d.base = next
-	snapshot, err := d.compile(d.overrides)
+	candidate, err := effectiveConfig(next, d.overrides)
 	if err != nil {
-		d.base = old
 		return err
 	}
-	if before != nil {
-		before()
+	snapshot, err := New(&candidate)
+	if err != nil {
+		return err
 	}
-	d.generation++
-	snapshot.generation = d.generation
-	d.current.Store(snapshot)
+	old := d.current.Load()
+	err = publishPolicy(publish, &candidate, func() error {
+		d.install(snapshot, before)
+		return nil
+	})
+	if err != nil {
+		d.current.Store(old)
+		return err
+	}
+	d.base = next
+	d.generation = snapshot.generation
 	return nil
 }
 
@@ -207,9 +272,6 @@ func (d *Dispatcher) ActiveConfig() (config.Config, uint64) {
 	raw, _ := json.Marshal(d.base)
 	var c config.Config
 	_ = json.Unmarshal(raw, &c)
-	for i := range c.Policies {
-		p := &c.Policies[i]
-		p.Rules = append(append([]config.Rule(nil), d.overrides[p.Name]...), p.Rules...)
-	}
+	c, _ = effectiveConfig(c, d.overrides)
 	return c, d.generation
 }
