@@ -10,7 +10,6 @@ import (
 	"strconv"
 	"time"
 
-	M "github.com/sagernet/sing/common/metadata"
 	"golang.org/x/net/dns/dnsmessage"
 )
 
@@ -32,7 +31,10 @@ func DefaultUDPProviders(strategies []string) []UDPProvider {
 		case "stun":
 			providers = append(providers, UDPProvider{ID: "cloudflare-stun", Method: "stun", Address: "stun.cloudflare.com:3478"})
 		case "dns":
-			providers = append(providers, UDPProvider{ID: "cloudflare-dns", Method: "dns", Address: "1.1.1.1:53"})
+			providers = append(providers,
+				UDPProvider{ID: "cloudflare-dns", Method: "dns", Address: "1.1.1.1:53"},
+				UDPProvider{ID: "google-dns", Method: "dns", Address: "8.8.8.8:53"},
+			)
 		}
 	}
 	return providers
@@ -153,9 +155,10 @@ func (m *Monitor) EvaluateUDP(ctx context.Context, route *Route, p Profile) (Dec
 		return d, nil
 	}
 	rounds, threshold := probe.rounds()
-	methods := probe.Strategies
-	if len(methods) == 0 {
-		methods = []string{"stun", "dns"}
+	qualifier := probe.QualificationMethod()
+	methods := []string{qualifier}
+	if len(probe.Strategies) != 1 {
+		methods = append(methods, "dns")
 	}
 	for _, method := range methods {
 		var providers []UDPProvider
@@ -165,23 +168,38 @@ func (m *Monitor) EvaluateUDP(ctx context.Context, route *Route, p Profile) (Dec
 			}
 		}
 		successes := 0
+		failed := make(map[string]bool)
 		for round := 0; round < rounds; round++ {
-			for attempt := 0; attempt < len(providers); attempt++ {
-				provider := providers[(round+attempt)%len(providers)]
+			// Reuse responsive alternates on subsequent rounds. An endpoint can
+			// be retried when every preferred endpoint fails in a later round.
+			ordered := make([]UDPProvider, 0, len(providers))
+			for _, retry := range []bool{false, true} {
+				for offset := range providers {
+					provider := providers[(round+offset)%len(providers)]
+					if failed[provider.ID] == retry {
+						ordered = append(ordered, provider)
+					}
+				}
+			}
+			for _, provider := range ordered {
+				if ctx.Err() != nil {
+					return d, ctx.Err()
+				}
 				start := time.Now()
 				err := route.autoUDP(ctx, provider, probe.Timeout)
 				d.UDPResults = append(d.UDPResults, UDPMeasurement{Provider: provider.ID, Method: method, Measurement: Measurement{OK: err == nil, Duration: time.Since(start), At: start, Err: err}})
-				if ctx.Err() != nil {
-					return Decision{}, ctx.Err()
-				}
+				failed[provider.ID] = err != nil
 				if err == nil {
 					successes++
+					if method == qualifier && successes >= threshold {
+						d.UDPAvailable = true
+					}
 					break
 				}
+				if ctx.Err() != nil {
+					return d, ctx.Err()
+				}
 			}
-		}
-		if method == probe.QualificationMethod() {
-			d.UDPAvailable = successes >= threshold
 		}
 	}
 	return d, nil
@@ -201,15 +219,27 @@ func (r *Route) autoUDP(ctx context.Context, provider UDPProvider, timeout time.
 			if len(reply) < 20 || binary.BigEndian.Uint16(reply) != 0x0101 || binary.BigEndian.Uint32(reply[4:]) != 0x2112a442 || string(reply[8:20]) != string(request[8:20]) || int(binary.BigEndian.Uint16(reply[2:])) != len(reply)-20 || (len(reply)-20)%4 != 0 {
 				return errors.New("invalid STUN response")
 			}
+			mapped := false
 			for pos := 20; pos < len(reply); {
 				if pos+4 > len(reply) {
 					return errors.New("invalid STUN attribute")
 				}
+				typ := binary.BigEndian.Uint16(reply[pos:])
 				size := int(binary.BigEndian.Uint16(reply[pos+2:]))
-				pos += 4 + (size+3)&^3
+				start := pos + 4
+				pos = start + ((size + 3) &^ 3)
 				if pos > len(reply) {
 					return errors.New("invalid STUN attribute")
 				}
+				if typ == 0x0020 {
+					if size < 2 || !(size == 8 && reply[start+1] == 1 || size == 20 && reply[start+1] == 2) {
+						return errors.New("invalid STUN mapped address")
+					}
+					mapped = true
+				}
+			}
+			if !mapped {
+				return errors.New("missing STUN mapped address")
 			}
 			return nil
 		}
@@ -244,26 +274,5 @@ func (r *Route) autoUDP(ctx context.Context, provider UDPProvider, timeout time.
 			return errors.New("candidate cannot resolve UDP target remotely")
 		}
 	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	conn, err := r.outbound.DialContext(ctx, "udp", M.ParseSocksaddr(provider.Address))
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	deadline, _ := ctx.Deadline()
-	if err = conn.SetDeadline(deadline); err != nil {
-		return err
-	}
-	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
-	defer stop()
-	if _, err = conn.Write(request); err != nil {
-		return err
-	}
-	reply := make([]byte, 65535)
-	n, err := conn.Read(reply)
-	if err != nil {
-		return err
-	}
-	return check(reply[:n])
+	return r.exchangeUDP(ctx, provider.Address, request, timeout, check)
 }

@@ -26,8 +26,7 @@ func TestAutoSTUNQualificationMatchesTransaction(t *testing.T) {
 			if n != 20 {
 				continue
 			}
-			reply := append([]byte(nil), b[:n]...)
-			binary.BigEndian.PutUint16(reply, 0x0101)
+			reply := stunSuccess(b[:n])
 			_, _ = sock.WriteTo(reply, addr)
 		}
 	}()
@@ -46,6 +45,7 @@ func TestSTUNRejectsMismatchedAndMalformedResponses(t *testing.T) {
 		{"transaction", func(b []byte) []byte { b[8] ^= 1; return b }},
 		{"type", func(b []byte) []byte { b[1] = 0x11; return b }},
 		{"length", func(b []byte) []byte { b[3] = 4; return b }},
+		{"missing mapped address", func(b []byte) []byte { b[3] = 0; return b[:20] }},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			sock, err := net.ListenPacket("udp", "127.0.0.1:0")
@@ -60,8 +60,7 @@ func TestSTUNRejectsMismatchedAndMalformedResponses(t *testing.T) {
 					if err != nil {
 						return
 					}
-					response := append([]byte(nil), b[:n]...)
-					binary.BigEndian.PutUint16(response, 0x0101)
+					response := stunSuccess(b[:n])
 					_, _ = sock.WriteTo(test.modify(response), addr)
 				}
 			}()
@@ -111,4 +110,11 @@ func TestDNSOnlyQualifiesMatchingResponses(t *testing.T) {
 	if err != nil || !d.UDPAvailable || len(d.UDPResults) != 3 {
 		t.Fatalf("decision=%+v err=%v", d, err)
 	}
+}
+
+func stunSuccess(request []byte) []byte {
+	reply := append(append([]byte(nil), request...), 0, 0x20, 0, 8, 0, 1, 0x2c, 0xbb, 0x5e, 0x12, 0xa4, 0x43)
+	binary.BigEndian.PutUint16(reply, 0x0101)
+	binary.BigEndian.PutUint16(reply[2:], 12)
+	return reply
 }

@@ -266,6 +266,17 @@ func (r *Route) UDP(ctx context.Context, address string, request, expected []byt
 	if r == nil || r.outbound == nil || timeout <= 0 || len(request) == 0 || len(expected) == 0 {
 		return errors.New("invalid UDP probe")
 	}
+	return r.exchangeUDP(ctx, address, request, timeout, func(reply []byte) error {
+		if string(reply) != string(expected) {
+			return errors.New("unexpected UDP reply")
+		}
+		return nil
+	})
+}
+
+// exchangeUDP uses a read deadline because Hysteria2 datagrams do not support
+// a combined read/write deadline. Closing the flow also interrupts cancelled probes.
+func (r *Route) exchangeUDP(ctx context.Context, address string, request []byte, timeout time.Duration, check func([]byte) error) error {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	c, err := r.outbound.DialContext(ctx, "udp", M.ParseSocksaddr(address))
@@ -273,12 +284,12 @@ func (r *Route) UDP(ctx context.Context, address string, request, expected []byt
 		return err
 	}
 	defer c.Close()
-	deadline, _ := ctx.Deadline()
-	if err = c.SetDeadline(deadline); err != nil {
-		return err
-	}
 	stop := context.AfterFunc(ctx, func() { _ = c.Close() })
 	defer stop()
+	deadline, _ := ctx.Deadline()
+	if err = c.SetReadDeadline(deadline); err != nil {
+		return err
+	}
 	if _, err = c.Write(request); err != nil {
 		return err
 	}
@@ -287,8 +298,5 @@ func (r *Route) UDP(ctx context.Context, address string, request, expected []byt
 	if err != nil {
 		return err
 	}
-	if string(b[:n]) != string(expected) {
-		return errors.New("unexpected UDP reply")
-	}
-	return nil
+	return check(b[:n])
 }
