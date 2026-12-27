@@ -57,9 +57,9 @@ var ErrPolicyRejected = errors.New("enforcement peer rejected the candidate poli
 // new epoch. The same peer must accept a fresh epoch to fence an earlier one.
 // Prepare must narrow to safe permissions for both policies and revoke
 // obsolete traffic before acknowledging. It may return ErrPolicyRejected
-// only when the previous enforcement and transaction state are intact. Commit may widen only for an
-// exact prepared receipt, after durably committing the new version. Errors
-// must leave enforcement narrowed.
+// only when the previous enforcement and transaction state are intact. Commit
+// may widen only for an exact prepared receipt, after durably committing the
+// new version. Errors must leave enforcement narrowed.
 type Peer interface {
 	Recover(context.Context, string) (Recovery, error)
 	Prepare(context.Context, Transaction) (Receipt, error)

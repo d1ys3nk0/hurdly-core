@@ -409,7 +409,7 @@ func startManagedWithEnforcement(ctx context.Context, path string, c *config.Con
 	}
 	hub, _ := management.NewHub(16, 16)
 	m := &managedRuntime{cfg: c, path: path, hub: hub, router: router, overridePath: os.Getenv("HURDLY_OVERRIDES_FILE"), observed: make(map[routing.Decision]string)}
-	runtime, gate, err := policygate.StartRuntime(ctx, c, engine.PortableOptions{Decider: m, OnStateChange: hub.Publish, OnSelected: func(d routing.Decision, id string) {
+	runtime, gate, err := policygate.StartRuntime(ctx, c, engine.PortableOptions{Decider: router, OnStateChange: hub.Publish, OnSelected: func(d routing.Decision, id string) {
 		m.observedMu.Lock()
 		if len(m.observed) >= 256 {
 			m.observed = make(map[routing.Decision]string)
