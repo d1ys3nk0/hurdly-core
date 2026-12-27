@@ -138,6 +138,10 @@ func (p *Pool) RecordCandidateProbe(id string, d health.Decision) {
 	}
 	sort.Slice(durations, func(i, j int) bool { return durations[i] < durations[j] })
 	sample := durations[len(durations)/2]
+	if len(durations)%2 == 0 {
+		lower := durations[len(durations)/2-1]
+		sample = lower + (sample-lower)/2
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for i := range p.snapshot.Active {
@@ -156,6 +160,10 @@ func (p *Pool) RecordCandidateProbe(id string, d health.Decision) {
 		sorted := append([]time.Duration(nil), h...)
 		sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
 		m.Median = sorted[len(sorted)/2]
+		if len(sorted)%2 == 0 {
+			lower := sorted[len(sorted)/2-1]
+			m.Median = lower + (m.Median-lower)/2
+		}
 		m.ProbeSuccesses, m.ProbeAttempts = probeCounts(d)
 		return
 	}

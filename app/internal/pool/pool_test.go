@@ -426,6 +426,13 @@ func TestProbeCompletionUsesMeasurementTime(t *testing.T) {
 
 func TestRecentCandidateMeasurementsUpdateMedian(t *testing.T) {
 	p := &Pool{snapshot: Snapshot{Generation: 1, Active: []Member{{ID: "a", Median: 9 * time.Second}}}}
+	for _, duration := range []time.Duration{time.Second, 3 * time.Second} {
+		p.RecordCandidateProbe("a", health.Decision{Eligible: true, Results: [][]health.Measurement{{{OK: true, Duration: duration}}}})
+	}
+	if got := p.Snapshot().Active[0].Median; got != 2*time.Second {
+		t.Fatalf("even sample median = %v, want 2s", got)
+	}
+	p = &Pool{snapshot: Snapshot{Generation: 1, Active: []Member{{ID: "a", Median: 9 * time.Second}}}}
 	for _, duration := range []time.Duration{time.Second, 3 * time.Second, 2 * time.Second} {
 		p.RecordCandidateProbe("a", health.Decision{Eligible: true, Results: [][]health.Measurement{{{OK: true, Duration: duration, At: time.Now()}}}})
 	}
