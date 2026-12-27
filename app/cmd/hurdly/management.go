@@ -46,6 +46,7 @@ func (m *managedRuntime) Snapshot(context.Context) (management.Snapshot, error) 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	s := management.Snapshot{Running: true, SourceFailures: m.runtime.SourceFailures(), BlockedReasons: m.runtime.BlockedReasons()}
+	s.ActiveDirect, s.ActiveFallback = m.runtime.ActiveDirectFlows()
 	for _, p := range m.cfg.Policies {
 		action := p.DefaultAction
 		if action == "" {
@@ -128,6 +129,8 @@ func (m *managedRuntime) Metrics(context.Context) (any, error) {
 		AgeSeconds *float64        `json:"age_seconds"`
 	}
 	type metrics struct {
+		ActiveDirect      int64            `json:"active_direct"`
+		ActiveFallback    int              `json:"active_fallback"`
 		Watchdog          watchdogMetrics  `json:"watchdog"`
 		Live              bool             `json:"live"`
 		Ready             bool             `json:"ready"`
@@ -167,6 +170,7 @@ func (m *managedRuntime) Metrics(context.Context) (any, error) {
 		}
 	}
 	v.TCP, v.UDP = m.runtime.ActiveFlows()
+	v.ActiveDirect, v.ActiveFallback = m.runtime.ActiveDirectFlows()
 	for _, count := range m.runtime.BlockedReasons() {
 		v.Blocked += count
 	}

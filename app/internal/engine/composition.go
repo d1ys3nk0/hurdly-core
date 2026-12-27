@@ -435,3 +435,10 @@ func (r *PortableRuntime) ReloadPolicy(reload func(before func()) error) error {
 func (r *PortableRuntime) ActiveFlows() (int64, int64) {
 	return r.flows.tcp.Load(), r.flows.udp.Load()
 }
+
+// ActiveDirectFlows reports explicit DIRECT and registered fallback flows.
+func (r *PortableRuntime) ActiveDirectFlows() (int64, int) {
+	r.fallbackFlows.mu.Lock()
+	defer r.fallbackFlows.mu.Unlock()
+	return r.flows.direct.Load(), len(r.fallbackFlows.flows)
+}

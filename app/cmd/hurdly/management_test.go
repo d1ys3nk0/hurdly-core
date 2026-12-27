@@ -637,6 +637,19 @@ func TestReloadRevokesOnlyEstablishedDirectFallback(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
+	status, e := client.Do(context.Background(), "GET", "/v1/status", nil)
+	if e != nil {
+		t.Fatal(e)
+	}
+	var activity map[string]any
+	if e = json.NewDecoder(status.Body).Decode(&activity); e != nil {
+		t.Fatal(e)
+	}
+	status.Body.Close()
+	if activity["active_direct"] != float64(1) || activity["active_fallback"] != float64(1) {
+		t.Fatalf("activity: %v", activity)
+	}
+
 	if e = os.WriteFile(path, []byte("{"), 0600); e != nil {
 		t.Fatal(e)
 	}

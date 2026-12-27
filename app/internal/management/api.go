@@ -45,6 +45,8 @@ type InboundPolicy struct {
 	EffectiveFallback string `json:"effective_fallback"`
 }
 type Snapshot struct {
+	ActiveDirect   int64             `json:"active_direct"`
+	ActiveFallback int               `json:"active_fallback"`
 	Inbounds       []InboundPolicy   `json:"inbounds"`
 	SourceFailures int               `json:"source_failures"`
 	BlockedReasons map[string]uint64 `json:"blocked_reasons"`

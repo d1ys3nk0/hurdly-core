@@ -161,10 +161,20 @@ func (d *portableDispatcher) NewConnection(ctx context.Context, conn net.Conn, m
 		_ = N.CloseOnHandshakeFailure(conn, close, errors.New("route unavailable"))
 		return
 	}
+	if decision.Action == "direct" {
+		close = d.trackDirect(ctx, close)
+	}
 	d.connections.NewConnection(ctx, target, conn, m, close)
 }
 
-type flowCounters struct{ tcp, udp atomic.Int64 }
+type flowCounters struct{ tcp, udp, direct atomic.Int64 }
+
+func (d *portableDispatcher) trackDirect(ctx context.Context, close N.CloseHandlerFunc) N.CloseHandlerFunc {
+	if d.flows == nil {
+		return close
+	}
+	return trackCounter(ctx, close, &d.flows.direct)
+}
 
 func (d *portableDispatcher) trackFlow(ctx context.Context, close N.CloseHandlerFunc, udp bool) N.CloseHandlerFunc {
 	if d.flows == nil {
@@ -174,6 +184,10 @@ func (d *portableDispatcher) trackFlow(ctx context.Context, close N.CloseHandler
 	if udp {
 		counter = &d.flows.udp
 	}
+	return trackCounter(ctx, close, counter)
+}
+
+func trackCounter(ctx context.Context, close N.CloseHandlerFunc, counter *atomic.Int64) N.CloseHandlerFunc {
 	counter.Add(1)
 	var once sync.Once
 	finish := func() { once.Do(func() { counter.Add(-1) }) }
@@ -394,7 +408,7 @@ allowed:
 		_ = N.CloseOnHandshakeFailure(conn, close, errors.New("route unavailable"))
 		return
 	}
-	d.connections.NewPacketConnection(ctx, target, conn, m, close)
+	d.connections.NewPacketConnection(ctx, target, conn, m, d.trackDirect(ctx, close))
 }
 
 // ValidatePortable checks settings required before activation without opening devices.
