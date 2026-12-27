@@ -53,6 +53,7 @@ type PortableRuntime struct {
 	sourceOptions     source.Options
 	generationMu      sync.Mutex
 	generationCancel  context.CancelFunc
+	liveInventory     map[routeMembership]struct{}
 	retirements       sync.WaitGroup
 }
 
@@ -209,6 +210,7 @@ func (r *PortableRuntime) prepareCandidates(ctx context.Context, c *config.Confi
 	generation := newCandidateFlowGeneration(batch.Close, prepared)
 	r.mu.Lock()
 	r.generationCancel = cancel
+	r.liveInventory = candidateInventory(nodes)
 	r.batch = batch
 	r.sourceFailures = failures
 	r.pools = prepared

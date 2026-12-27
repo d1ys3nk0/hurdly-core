@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"maps"
 	"reflect"
 	"time"
 
@@ -121,6 +122,7 @@ func (r *PortableRuntime) restorePriorGeneration(ctx context.Context, c *config.
 	}
 	registry.values, registry.generation = selectors, next
 	r.pools, r.batch, r.generationCancel = prepared, batch, cancel
+	r.liveInventory = candidateInventory(nodes)
 	registry.mu.Unlock()
 	r.mu.Unlock()
 	published = true
@@ -171,6 +173,8 @@ func (r *PortableRuntime) RefreshSources(ctx context.Context) (result error) {
 	stop := context.AfterFunc(r.runtimeCtx, cancel)
 	r.mu.Unlock()
 	defer func() { stop(); cancel(); r.controls.Done() }()
+	r.generationMu.Lock()
+	defer r.generationMu.Unlock()
 	defer func() {
 		if result != nil && operation.Err() == nil {
 			r.mu.Lock()
@@ -178,8 +182,6 @@ func (r *PortableRuntime) RefreshSources(ctx context.Context) (result error) {
 			r.mu.Unlock()
 		}
 	}()
-	r.generationMu.Lock()
-	defer r.generationMu.Unlock()
 	if operation.Err() != nil {
 		return operation.Err()
 	}
@@ -209,7 +211,33 @@ func (r *PortableRuntime) RefreshSources(ctx context.Context) (result error) {
 	}()
 	locked := false
 	var oldGeneration *flowGeneration
+	var inventory map[routeMembership]struct{}
+	cachedInventory := candidateInventory(manager.Snapshot())
+	unchanged := false
 	err = manager.RefreshPrepared(operation, func(nodes []source.Candidate) error {
+		inventory = candidateInventory(nodes)
+		r.mu.RLock()
+		unchanged = maps.Equal(r.liveInventory, inventory)
+		ready := true
+		if unchanged && !maps.Equal(cachedInventory, inventory) {
+			// A partially qualified startup generation can be live even if
+			// startup retained a different inventory on disk.
+			for _, p := range r.pools {
+				if len(p.pool.Snapshot().Active) == 0 {
+					ready = false
+					break
+				}
+			}
+		}
+		r.mu.RUnlock()
+		if unchanged {
+			// Recovery already rechecks the live routes. Keep the existing
+			// generation and stream leases while confirming the fetched inventory.
+			if !ready {
+				return errors.New("live pool has no qualified members")
+			}
+			return nil
+		}
 		var prepareErr error
 		batch, prepared, selectors, prepareErr = buildCandidateGeneration(operation, r.config, nodes)
 		if prepareErr != nil {
@@ -255,6 +283,15 @@ func (r *PortableRuntime) RefreshSources(ctx context.Context) (result error) {
 	if publicationErr == nil {
 		publicationErr = closeErr
 	}
+	if unchanged {
+		if publicationErr == nil {
+			r.mu.Lock()
+			r.sourceLastSuccess = time.Now()
+			r.sourceFailures = 0
+			r.mu.Unlock()
+		}
+		return publicationErr
+	}
 	next := newCandidateFlowGeneration(batch.Close, prepared)
 	oldCancel := r.generationCancel
 	var retirementDeadline time.Time
@@ -267,6 +304,7 @@ func (r *PortableRuntime) RefreshSources(ctx context.Context) (result error) {
 	}
 	r.registry.values, r.registry.generation = selectors, next
 	r.pools, r.batch, r.generationCancel = prepared, batch, generationCancel
+	r.liveInventory = inventory
 	if publicationErr == nil {
 		r.sourceLastSuccess = time.Now()
 		r.sourceFailures = 0
@@ -293,6 +331,22 @@ func (r *PortableRuntime) RefreshSources(ctx context.Context) (result error) {
 		}()
 	}
 	return publicationErr
+}
+
+type routeMembership struct {
+	id, source string
+}
+
+// Candidate IDs cover normalized outbound options, including credentials.
+// Only source membership affects pool routing; feed order and labels do not.
+func candidateInventory(nodes []source.Candidate) map[routeMembership]struct{} {
+	inventory := make(map[routeMembership]struct{}, len(nodes))
+	for _, candidate := range nodes {
+		for _, membership := range candidate.Membership {
+			inventory[routeMembership{candidate.ID, membership.Source}] = struct{}{}
+		}
+	}
+	return inventory
 }
 
 // newCandidateFlowGeneration keeps route resources alive until cancelled

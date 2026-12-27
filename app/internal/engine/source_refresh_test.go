@@ -344,6 +344,16 @@ func TestRefreshDrainsHeldTCPFlow(t *testing.T) {
 	if line, err := oldReader.ReadString('\n'); err != nil || line != "old\n" {
 		t.Fatalf("old flow: %q %v", line, err)
 	}
+	if err := rt.RefreshSources(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(rt.drainTimeout + 100*time.Millisecond)
+	_ = old.SetDeadline(time.Now().Add(time.Second))
+	fmt.Fprint(old, "unchanged\n")
+	if line, err := oldReader.ReadString('\n'); err != nil || line != "unchanged\n" {
+		t.Fatalf("unchanged source interrupted stream: %q %v", line, err)
+	}
+	_ = old.SetDeadline(time.Time{})
 	if err := os.WriteFile(path, []byte(second.URL), 0600); err != nil {
 		t.Fatal(err)
 	}
