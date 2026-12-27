@@ -89,10 +89,7 @@ func (c *Controller) Step(ctx context.Context) error {
 			}
 			// Confirmed full loss calls for a fresh survey of the entire inventory,
 			// including candidates previously placed on cooldown.
-			if err = c.pool.Survey(ctx, c.cfg, c.bound); err != nil {
-				c.failedRounds = 0
-				return err
-			}
+			surveyErr := c.pool.Survey(ctx, c.cfg, c.bound)
 			qualified := make(map[string]bool)
 			snap := c.pool.Snapshot()
 			for _, member := range snap.Active {
@@ -109,6 +106,9 @@ func (c *Controller) Step(ctx context.Context) error {
 				}
 			}
 			c.failedRounds = 0
+			if surveyErr != nil {
+				return surveyErr
+			}
 		}
 	} else {
 		c.failedRounds = 0
