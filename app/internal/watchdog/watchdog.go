@@ -5,12 +5,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -43,6 +46,7 @@ type Config struct {
 	MaxBody            int64
 	ExpectedBytes      int64
 	ExpectedStatus     int
+	Range              string
 }
 
 func (c Config) Validate() error {
@@ -57,7 +61,39 @@ func (c Config) Validate() error {
 	if c.Timeout <= 0 || c.Timeout > 5*time.Minute || c.MaxBody <= 0 || c.MaxBody > 16<<20 || c.ExpectedBytes < 0 || c.ExpectedBytes > c.MaxBody || c.ExpectedStatus < 100 || c.ExpectedStatus > 599 {
 		return errors.New("invalid timeout, body limit or expected status")
 	}
+	if c.Range != "" {
+		start, end, ok := parseRange(c.Range)
+		if !ok || end-start+1 > c.MaxBody || c.ExpectedStatus != http.StatusPartialContent || c.ExpectedBytes != end-start+1 {
+			return errors.New("invalid byte range")
+		}
+	}
 	return nil
+}
+
+func parseRange(s string) (int64, int64, bool) {
+	if !strings.HasPrefix(s, "bytes=") {
+		return 0, 0, false
+	}
+	parts := strings.Split(strings.TrimPrefix(s, "bytes="), "-")
+	if len(parts) != 2 {
+		return 0, 0, false
+	}
+	start, e1 := strconv.ParseInt(parts[0], 10, 64)
+	end, e2 := strconv.ParseInt(parts[1], 10, 64)
+	return start, end, e1 == nil && e2 == nil && start >= 0 && end >= start && end-start < 16<<20
+}
+
+func validContentRange(value, requested string) bool {
+	start, end, ok := parseRange(requested)
+	if !ok {
+		return false
+	}
+	prefix := fmt.Sprintf("bytes %d-%d/", start, end)
+	if !strings.HasPrefix(value, prefix) {
+		return false
+	}
+	total, err := strconv.ParseInt(strings.TrimPrefix(value, prefix), 10, 64)
+	return err == nil && total > end
 }
 
 func Probe(ctx context.Context, c Config) (s Snapshot) {
@@ -77,6 +113,9 @@ func Probe(ctx context.Context, c Config) (s Snapshot) {
 	if err != nil {
 		return
 	}
+	if c.Range != "" {
+		req.Header.Set("Range", c.Range)
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		if isTimeout(err) {
@@ -87,6 +126,10 @@ func Probe(ctx context.Context, c Config) (s Snapshot) {
 	defer resp.Body.Close()
 	s.StatusCode = resp.StatusCode
 	if resp.StatusCode != c.ExpectedStatus {
+		s.Result = Rejected
+		return
+	}
+	if c.Range != "" && !validContentRange(resp.Header.Get("Content-Range"), c.Range) {
 		s.Result = Rejected
 		return
 	}

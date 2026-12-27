@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -229,5 +230,144 @@ func TestWatchdogDetectsListenerFailureWhilePoolReady(t *testing.T) {
 	}
 	if code, out := run(gateway); code != 0 {
 		t.Fatalf("gateway transfer %d %s", code, out)
+	}
+}
+
+func TestWatchdogProviderChecksAndAuthenticatedMetrics(t *testing.T) {
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Host == "slow.invalid" {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		if r.Header.Get("Range") != "bytes=0-3" {
+			t.Error("missing range")
+		}
+		w.Header().Set("Content-Range", "bytes 0-3/10")
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write([]byte("data"))
+	}))
+	defer proxy.Close()
+	dir := t.TempDir()
+	providers := filepath.Join(dir, "providers.json")
+	if err := os.WriteFile(providers, []byte(`[{"name":"good","target":"http://good.invalid/path?secret=hidden","expected_status":206,"expected_bytes":4,"range":"bytes=0-3"},{"name":"bad","target":"http://slow.invalid","expected_status":200,"expected_bytes":4}]`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	token := filepath.Join(dir, "token")
+	if err := os.WriteFile(token, []byte("0123456789abcdef0123456789abcdef"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := l.Addr().String()
+	l.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan int, 1)
+	var out, stderr bytes.Buffer
+	go func() {
+		done <- runWatchdog(ctx, []string{"-proxy", proxy.URL, "-providers-file", providers, "-status-file", filepath.Join(dir, "status"), "-metrics-listen", addr, "-metrics-token-file", token, "-interval", "1h"}, &out, &stderr)
+	}()
+	client := http.Client{Timeout: time.Second}
+	var body string
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		req, _ := http.NewRequest("GET", "http://"+addr+"/metrics", nil)
+		req.Header.Set("Authorization", "Bearer 0123456789abcdef0123456789abcdef")
+		resp, err := client.Do(req)
+		if err == nil {
+			data, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			body = string(data)
+			if strings.Contains(body, `hurdly_watchdog_up{provider="bad"} 0`) {
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !strings.Contains(body, `hurdly_watchdog_up{provider="good"} 1`) || strings.Contains(body, "hidden") {
+		cancel()
+		<-done
+		t.Fatalf("bad metrics %s stderr %s", body, stderr.String())
+	}
+	cancel()
+	if code := <-done; code != 0 {
+		t.Fatalf("exit %d %s", code, stderr.String())
+	}
+	if strings.Contains(out.String(), "hidden") || !strings.Contains(out.String(), `"result":"success"`) {
+		t.Fatalf("output %s", out.String())
+	}
+}
+
+func TestWatchdogMetricsUnixSocketPreservesExistingPath(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix sockets unavailable")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "metrics.sock")
+	if err := os.WriteFile(path, []byte("existing"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	token := filepath.Join(dir, "token")
+	if err := os.WriteFile(token, []byte("0123456789abcdef0123456789abcdef"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var out, stderr bytes.Buffer
+	code := runWatchdog(context.Background(), []string{"-proxy", "http://127.0.0.1:1", "-target", "http://fixture.invalid", "-status-file", filepath.Join(dir, "status"), "-metrics-socket", path, "-metrics-token-file", token}, &out, &stderr)
+	content, err := os.ReadFile(path)
+	if code == 0 || err != nil || string(content) != "existing" || strings.Contains(stderr.String(), "flag provided but not defined") {
+		t.Fatalf("exit %d content %q err %v", code, content, err)
+	}
+}
+
+func TestWatchdogMetricsUnixSocket(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix sockets unavailable")
+	}
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok")) }))
+	defer proxy.Close()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "m.sock")
+	token := filepath.Join(dir, "token")
+	if err := os.WriteFile(token, []byte("0123456789abcdef0123456789abcdef"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan int, 1)
+	var out, stderr bytes.Buffer
+	go func() {
+		done <- runWatchdog(ctx, []string{"-proxy", proxy.URL, "-target", "http://example.invalid", "-status-file", filepath.Join(dir, "status"), "-metrics-socket", path, "-metrics-token-file", token, "-interval", "1h"}, &out, &stderr)
+	}()
+	transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", path)
+	}}
+	defer transport.CloseIdleConnections()
+	client := http.Client{Transport: transport, Timeout: time.Second}
+	var body string
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		req, _ := http.NewRequest("GET", "http://unix/metrics", nil)
+		req.Header.Set("Authorization", "Bearer 0123456789abcdef0123456789abcdef")
+		resp, err := client.Do(req)
+		if err == nil {
+			data, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			body = string(data)
+			if strings.Contains(body, `hurdly_watchdog_up{provider="default"} 1`) {
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	info, err := os.Stat(path)
+	cancel()
+	code := <-done
+	if err != nil || info.Mode().Perm() != 0600 || !strings.Contains(body, `hurdly_watchdog_up{provider="default"} 1`) || code != 0 {
+		t.Fatalf("info %v error %v metrics %q code %d stderr %s", info, err, body, code, stderr.String())
+	}
+	if _, err := os.Lstat(path); !os.IsNotExist(err) {
+		t.Fatalf("socket not removed: %v", err)
 	}
 }

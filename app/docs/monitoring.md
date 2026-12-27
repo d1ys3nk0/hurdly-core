@@ -2,8 +2,35 @@
 
 The optional local management listener exposes `GET /v1/metrics` as JSON. It requires the control bearer token; the separate events token cannot scrape it. The listener binds only loopback. Treat the response as operational information and protect the control token as described in [management controls](management.md).
 
-`live` means the management process answered. `ready` means every configured pool is ready; it does not prove a client transfer. `pools` and `inbounds` follow configuration order and use numeric ordinals rather than names. Each list is limited to 4096 entries; `truncated` reports overflow. Active and reserve counts describe currently admitted members. `probe_age_seconds` is null until a measurement completes; `probe_failures_total` counts completed failed evaluations over the lifetime of the current pool instance, resetting when source refresh replaces it. Shared measurements are counted once for each evaluating pool. A failed measurement does not establish whether the provider or the candidate path caused it. `source_failures` is the current unavailable source count. No provider URLs, candidate identifiers, destinations or raw errors are included.
+`live` indicates the recovery process is responsive. The authenticated `GET /v1/live` endpoint returns HTTP 503 when recovery is unresponsive. `ready` means every configured pool is ready; it does not prove a client transfer. `pools` and `inbounds` follow configuration order and use numeric ordinals rather than names. Each list is limited to 4096 entries; `truncated` reports overflow. Active and reserve counts describe currently admitted members. `probe_age_seconds` is null until a measurement completes; `probe_failures_total` counts completed failed evaluations over the lifetime of the current pool instance, resetting when source refresh replaces it. Shared measurements are counted once for each evaluating pool. A failed measurement does not establish whether the provider or the candidate path caused it. `source_failures` is the current unavailable source count. `source_exclusions` counts entries skipped by tolerant import. No provider URLs, candidate identifiers, destinations or raw errors are included.
 
 `active_tcp` and `active_udp` count inbound connections and packet associations until their close or cancellation. `blocked_total` counts rejected traffic. `kill_switch_enabled_inbounds` counts configured inbound policies with the kill switch enabled. Each inbound also reports its kill-switch setting and effective fallback. These are configuration state, not evidence that a transfer succeeded.
 
 To include independent client transfer results, run `hurdly watchdog` separately with its `-status-file` and configure the gateway with `HURDLY_WATCHDOG_STATUS_FILE` pointing to that private file. `HURDLY_WATCHDOG_MAX_AGE` is a Go duration, default `2m30s`, at most `24h`. An invalid duration or unreadable, invalid, non-private or missing status yields `absent`. `fresh` or `stale` includes the bounded transfer result, HTTP status code when observed, and completion age. A stale successful result is not current transfer success. A watchdog failure or status read failure does not alter forwarding.
+
+## Independent provider metrics
+
+`hurdly watchdog` can probe up to 16 providers independently through the configured HTTP proxy. Put the provider definitions in a private file readable only by the watchdog user, for example `providers.json` with mode `0600`:
+
+```json
+[
+  {"name":"provider_a","target":"https://provider-a.example/probe","expected_status":200,"expected_bytes":32768},
+  {"name":"provider_b","target":"https://provider-b.example/probe","expected_status":206,"expected_bytes":32768,"range":"bytes=0-32767"}
+]
+```
+
+The range response must contain the matching `Content-Range` and exact body length. Both targets must return the expected status and body length for their individual checks. Names contain only ASCII letters, numbers and underscores, start with a letter, and are limited to 32 characters. Choose names that are safe to expose as metric labels. URLs, paths and proxy credentials are never included in metrics or status output. Use a private provider file even when its URLs do not contain credentials.
+
+Create a separate private bearer-token file with at least 32 characters. Pass its path with `-metrics-token-file` and use `-metrics-listen 127.0.0.1:9118` to enable `GET /metrics`. The listener accepts only an explicit loopback IP address. Give the collector access through the same network namespace or a separately secured local proxy. Keep the token distinct from gateway control and proxy credentials. Never expose the metrics listener publicly. Example invocation:
+
+```sh
+hurdly watchdog -proxy http://127.0.0.1:8080 \
+  -providers-file /run/secrets/watchdog-providers.json \
+  -status-file /run/hurdly/watchdog.json \
+  -metrics-listen 127.0.0.1:9118 \
+  -metrics-token-file /run/secrets/watchdog-metrics-token
+```
+
+The collector sends `Authorization: Bearer <token>` over its secured local connection. The metrics include `hurdly_watchdog_up`, `hurdly_watchdog_duration_seconds`, and `hurdly_watchdog_completed_timestamp_seconds`, each labeled by provider. A zero success gauge represents the most recent failed transfer. Check the completion timestamp as well, since a previously successful transfer can become stale. The status file retains its existing JSON shape and reports success if any provider succeeds. Otherwise, it reports the first provider's failure classification. A running but failing watchdog does not alter gateway forwarding.
+
+Alternatively, pass `-metrics-socket /run/hurdly/watchdog.sock` in place of `-metrics-listen`. This creates a mode `0600` Unix socket. A collector in another container can reach it through a shared directory when it runs as the same user. The socket directory must not be writable by group or other users. The watchdog refuses to replace an existing socket or file, and removes only the socket it created when it exits. Remove a stale socket only after confirming its owner has stopped. Authentication with the metrics bearer token remains required on the Unix socket.
