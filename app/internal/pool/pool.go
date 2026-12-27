@@ -74,6 +74,8 @@ type Pool struct {
 	routes                             map[string]*health.Route
 	profile                            health.Profile
 	history                            map[string][]time.Duration
+	rankingEnabled                     bool
+	rankingIncumbent                   string
 	recoveryStarted, recoveryCompleted time.Time
 	minimum, activeLimit               int
 }
@@ -94,6 +96,7 @@ func (p *Pool) Snapshot() Snapshot {
 func (p *Pool) publish(s Snapshot) {
 	p.mu.Lock()
 	s.Generation = p.snapshot.Generation + 1
+	p.protectRankingIncumbent(&s, s.Complete)
 	p.snapshot = s
 	p.mu.Unlock()
 }
@@ -120,7 +123,7 @@ func (p *Pool) RecordProbe(d health.Decision) {
 	p.probeCompleted = completed
 }
 
-// RecordCandidateProbe updates the rolling transfer median for a currently active member.
+// RecordCandidateProbe updates the rolling transfer median for a qualified member.
 func (p *Pool) RecordCandidateProbe(id string, d health.Decision) {
 	if !d.Eligible {
 		return
@@ -144,28 +147,30 @@ func (p *Pool) RecordCandidateProbe(id string, d health.Decision) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	for i := range p.snapshot.Active {
-		m := &p.snapshot.Active[i]
-		if m.ID != id {
-			continue
+	for _, group := range [][]Member{p.snapshot.Active, p.snapshot.Reserve} {
+		for i := range group {
+			m := &group[i]
+			if m.ID != id {
+				continue
+			}
+			if p.history == nil {
+				p.history = make(map[string][]time.Duration)
+			}
+			h := append(p.history[id], sample)
+			if len(h) > 5 {
+				h = h[len(h)-5:]
+			}
+			p.history[id] = h
+			sorted := append([]time.Duration(nil), h...)
+			sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
+			m.Median = sorted[len(sorted)/2]
+			if len(sorted)%2 == 0 {
+				lower := sorted[len(sorted)/2-1]
+				m.Median = lower + (m.Median-lower)/2
+			}
+			m.ProbeSuccesses, m.ProbeAttempts = probeCounts(d)
+			return
 		}
-		if p.history == nil {
-			p.history = make(map[string][]time.Duration)
-		}
-		h := append(p.history[id], sample)
-		if len(h) > 5 {
-			h = h[len(h)-5:]
-		}
-		p.history[id] = h
-		sorted := append([]time.Duration(nil), h...)
-		sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
-		m.Median = sorted[len(sorted)/2]
-		if len(sorted)%2 == 0 {
-			lower := sorted[len(sorted)/2-1]
-			m.Median = lower + (m.Median-lower)/2
-		}
-		m.ProbeSuccesses, m.ProbeAttempts = probeCounts(d)
-		return
 	}
 }
 
@@ -354,10 +359,7 @@ func (p *Pool) survey(ctx context.Context, c Config, candidates []Candidate, eva
 	completed := 0
 	publish := func(complete bool) {
 		sort.Slice(members, func(i, j int) bool {
-			if members[i].Median != members[j].Median {
-				return members[i].Median < members[j].Median
-			}
-			return members[i].ID < members[j].ID
+			return faster(members[i], members[j])
 		})
 		shown := members
 		if !complete {
@@ -373,10 +375,7 @@ func (p *Pool) survey(ctx context.Context, c Config, candidates []Candidate, eva
 				}
 			}
 			sort.Slice(shown, func(i, j int) bool {
-				if shown[i].Median != shown[j].Median {
-					return shown[i].Median < shown[j].Median
-				}
-				return shown[i].ID < shown[j].ID
+				return faster(shown[i], shown[j])
 			})
 		}
 		s := Snapshot{State: Waiting, Complete: complete}

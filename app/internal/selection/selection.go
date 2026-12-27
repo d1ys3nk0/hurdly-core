@@ -47,6 +47,9 @@ func New(mode string, p *pool.Pool, candidates []candidateroute.Candidate) (*Sel
 		}
 		s.candidates[c.ID()] = c
 	}
+	if mode == "fastest" {
+		p.SetRankingIncumbent("")
+	}
 	return s, nil
 }
 
@@ -175,17 +178,8 @@ func (s *Selector) selectID(snapshot pool.Snapshot) (string, error) {
 		if s.pool.DynamicRanking() {
 			for _, current := range snapshot.Active {
 				if current.ID == s.current && current.Median > 0 {
-					percent := s.pool.DynamicRankingSwitchThresholdPercent()
-					if percent == 0 {
-						if best.Median >= current.Median-current.Median/10 {
-							return current.ID, nil
-						}
-					} else {
-						threshold := current.Median/100*time.Duration(percent) + current.Median%100*time.Duration(percent)/100
-						remainder := current.Median % 100 * time.Duration(percent) % 100
-						if best.Median > threshold || (best.Median == threshold && remainder == 0) {
-							return current.ID, nil
-						}
+					if !pool.ChallengerWins(best.Median, current.Median, s.pool.DynamicRankingSwitchThresholdPercent()) {
+						return current.ID, nil
 					}
 				}
 			}
@@ -193,6 +187,7 @@ func (s *Selector) selectID(snapshot pool.Snapshot) (string, error) {
 				s.switches++
 			}
 			s.current = best.ID
+			s.pool.SetRankingIncumbent(best.ID)
 		}
 		return best.ID, nil
 	case "round-robin":
@@ -340,6 +335,9 @@ func (s *Selector) InheritState(old *Selector) error {
 	if mode == "manual" || mode == "fastest" {
 		s.current = current
 		s.switches = switches
+	}
+	if mode == "fastest" {
+		s.pool.RestoreRankingIncumbent(current)
 	}
 	return nil
 }

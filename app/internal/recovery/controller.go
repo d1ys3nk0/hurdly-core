@@ -102,10 +102,26 @@ func recheck(ctx context.Context, p *pool.Pool, cfg pool.Config, bound []candida
 			allFailed = false
 		}
 	}
-	activeAllFailed := allFailed
-	result.AllFailed = allFailed
+	for _, m := range snap.Active {
+		d, ok := decisions[m.ID]
+		if !ok || !valid[m.ID] {
+			result.Assessments[m.ID] = health.Inconclusive
+			continue
+		}
+		if d.Eligible {
+			result.Assessments[m.ID] = health.Healthy
+			continue
+		}
+		if candidateErr == nil && corroborated(d, decisions, m.ID, cfg.Profile) {
+			result.Assessments[m.ID] = health.CandidatePathFailed
+			result.Lost = append(result.Lost, m.ID)
+		} else {
+			result.Assessments[m.ID] = health.Inconclusive
+		}
+	}
+	result.AllFailed = allFailed && len(result.Lost) == 0
 	var confirmationErr error
-	if ref.Enabled && allFailed {
+	if ref.Enabled && allFailed && len(result.Lost) == 0 {
 		confirmCtx, confirmCancel := context.WithTimeout(ctx, cfg.SurveyTimeout)
 		type refResult struct {
 			d   health.Decision
@@ -200,23 +216,6 @@ func recheck(ctx context.Context, p *pool.Pool, cfg pool.Config, bound []candida
 		}
 	}
 
-	for _, m := range snap.Active {
-		d, ok := decisions[m.ID]
-		if !ok || !valid[m.ID] {
-			result.Assessments[m.ID] = health.Inconclusive
-			continue
-		}
-		if d.Eligible {
-			result.Assessments[m.ID] = health.Healthy
-			continue
-		}
-		if candidateErr == nil && !(ref.Enabled && activeAllFailed) && corroborated(d, decisions, m.ID, cfg.Profile) {
-			result.Assessments[m.ID] = health.CandidatePathFailed
-			result.Lost = append(result.Lost, m.ID)
-		} else {
-			result.Assessments[m.ID] = health.Inconclusive
-		}
-	}
 	if candidateErr != nil {
 		return result, candidateErr
 	}
@@ -227,6 +226,8 @@ func recheck(ctx context.Context, p *pool.Pool, cfg pool.Config, bound []candida
 		if err := p.ReplaceLost(ctx, cfg, bound, snap.Generation, result.Lost); err != nil {
 			return result, err
 		}
+	} else if result.Complete && !result.AllFailed {
+		p.RankQualified(snap.Generation, decisions)
 	}
 	return result, nil
 }
