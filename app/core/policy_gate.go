@@ -16,6 +16,10 @@ import (
 // by the embedding owner. See the peer methods for their enforcement duties.
 type EnforcementPeer = policygate.Peer
 
+// ErrPolicyRejected can be returned from Prepare when validation failed
+// before changing enforcement rules, flows, or the peer's transaction state.
+var ErrPolicyRejected = policygate.ErrPolicyRejected
+
 type (
 	PolicyVersion     = policygate.Version
 	PolicyReceipt     = policygate.Receipt
@@ -25,7 +29,10 @@ type (
 
 // StartWithEnforcement recovers, prepares and commits the initial portable
 // policy before admitting routes. The optional overrides path restores the
-// effective policy's persisted overrides before preparation.
+// effective policy's persisted overrides before preparation. If the peer has
+// committed a prior policy, its digest must match the effective local policy.
+// After an interrupted update, reconcile the local configuration and override
+// files with the peer's committed policy before restarting.
 func StartWithEnforcement(ctx context.Context, c *Config, peer EnforcementPeer, overridesPath string) (*Runtime, error) {
 	if c == nil || c.value == nil || peer == nil {
 		return nil, errors.New("configuration and enforcement peer are required")

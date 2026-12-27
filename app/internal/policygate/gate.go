@@ -47,11 +47,17 @@ type Recovery struct {
 	Committed Version
 }
 
+// ErrPolicyRejected identifies a Prepare rejection made before changing any
+// transaction state, enforcement rules, or existing flows.
+var ErrPolicyRejected = errors.New("enforcement peer rejected the candidate policy")
+
 // Peer is supplied by the embedding owner. Implementations must serialize
 // epochs, fence stale operations, and honor cancellation. Callbacks must not
 // reenter the runtime. Recover must narrow and revoke before acknowledging a
-// new epoch. Prepare must narrow to safe permissions for both policies and
-// revoke obsolete traffic before acknowledging. Commit may widen only for an
+// new epoch. The same peer must accept a fresh epoch to fence an earlier one.
+// Prepare must narrow to safe permissions for both policies and revoke
+// obsolete traffic before acknowledging. It may return ErrPolicyRejected
+// only when the previous enforcement and transaction state are intact. Commit may widen only for an
 // exact prepared receipt, after durably committing the new version. Errors
 // must leave enforcement narrowed.
 type Peer interface {
@@ -118,7 +124,7 @@ func (g *Gate) start(ctx context.Context, install func() error) error {
 		g.stopped = true
 		return fmt.Errorf("recover enforcement policy: %w", err)
 	}
-	return g.change(ctx, &c, install)
+	return g.change(ctx, &c, install, true)
 }
 
 func (g *Gate) Publisher(ctx context.Context) routing.Publish {
@@ -128,7 +134,7 @@ func (g *Gate) Publisher(ctx context.Context) routing.Publish {
 	return func(c *config.Config, install func() error) error {
 		g.mu.Lock()
 		defer g.mu.Unlock()
-		return g.change(ctx, c, install)
+		return g.change(ctx, c, install, false)
 	}
 }
 
@@ -139,7 +145,7 @@ func (g *Gate) Close() error {
 	return g.stop()
 }
 
-func (g *Gate) change(ctx context.Context, c *config.Config, install func() error) error {
+func (g *Gate) change(ctx context.Context, c *config.Config, install func() error, startup bool) error {
 	if g.stopped {
 		return errors.New("enforcement requires recovery on restart")
 	}
@@ -157,11 +163,18 @@ func (g *Gate) change(ctx context.Context, c *config.Config, install func() erro
 	if err := json.Unmarshal(snapshot, &envelope); err != nil {
 		return err
 	}
+	if startup && g.version.Generation != 0 && g.version.Digest != envelope.Digest {
+		return errors.New("local policy digest differs from the recovered committed policy")
+	}
 	id := transactionID()
 	next := Version{Generation: g.version.Generation + 1, Digest: envelope.Digest}
 	receipt := Receipt{Epoch: g.epoch, ID: id, Previous: g.version, Next: next}
-	g.open.Store(nil)
+	old := g.open.Swap(nil)
 	got, err := g.peer.Prepare(ctx, Transaction{Receipt: receipt, Snapshot: string(snapshot)})
+	if errors.Is(err, ErrPolicyRejected) && got == (Receipt{}) {
+		g.open.Store(old)
+		return err
+	}
 	if err != nil {
 		return g.fail("prepare enforcement policy", err)
 	}
@@ -183,9 +196,6 @@ func (g *Gate) change(ctx context.Context, c *config.Config, install func() erro
 	}
 	if got != receipt {
 		return g.fail("commit enforcement policy", errors.New("receipt mismatch"))
-	}
-	if err := ctx.Err(); err != nil {
-		return g.fail("commit enforcement policy", err)
 	}
 	g.version = next
 	g.open.Store(&next)

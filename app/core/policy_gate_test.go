@@ -17,15 +17,16 @@ import (
 )
 
 type policyPeer struct {
-	t            *testing.T
-	address      string
-	epoch        string
-	committed    core.PolicyVersion
-	prepared     int
-	recoveries   int
-	refuseCommit bool
-	wrongPrepare bool
-	beforeCommit func()
+	t             *testing.T
+	address       string
+	epoch         string
+	committed     core.PolicyVersion
+	prepared      int
+	recoveries    int
+	refuseCommit  bool
+	wrongPrepare  bool
+	rejectPrepare bool
+	beforeCommit  func()
 }
 
 func (p *policyPeer) Recover(_ context.Context, epoch string) (core.PolicyRecovery, error) {
@@ -51,6 +52,9 @@ func (p *policyPeer) Prepare(_ context.Context, tx core.PolicyTransaction) (core
 			p.t.Fatal("Core listener started before preparation")
 		}
 		l.Close()
+	}
+	if p.rejectPrepare {
+		return core.PolicyReceipt{}, core.ErrPolicyRejected
 	}
 	if p.wrongPrepare {
 		tx.ID = "stale"
@@ -193,5 +197,73 @@ func TestEnforcedRoutesWaitForCommit(t *testing.T) {
 	}
 	if routes() {
 		t.Fatal("routed after failed commit")
+	}
+}
+
+func TestRestartRejectsUncommittedOverrideDigest(t *testing.T) {
+	cfg, _, addr := gatedConfig(t)
+	peer := &policyPeer{t: t, address: addr}
+	path := filepath.Join(t.TempDir(), "overrides.json")
+	r, err := core.StartWithEnforcement(context.Background(), cfg, peer, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Model an interruption after the candidate override was persisted but
+	// before the peer durably committed the transaction.
+	if err := os.WriteFile(path, []byte(`{"p":[{"ip":"192.0.2.1","action":"block"}]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	n, err := core.StartWithEnforcement(context.Background(), cfg, peer, path)
+	if err == nil {
+		n.Close()
+		t.Fatal("restart activated an override the peer never committed")
+	}
+	if peer.prepared != 1 || peer.committed.Generation != 1 {
+		t.Fatalf("mismatched startup proceeded to prepare: %+v", peer)
+	}
+}
+
+func TestRejectedPreparePreservesCommittedPolicy(t *testing.T) {
+	cfg, _, addr := gatedConfig(t)
+	peer := &policyPeer{t: t, address: addr}
+	r, err := core.StartWithEnforcement(context.Background(), cfg, peer, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	rules := []core.PolicyRule{{IP: "192.0.2.1", Action: "block"}}
+	peer.rejectPrepare = true
+	if err := r.UpdateOverrides(context.Background(), "p", rules); !errors.Is(err, core.ErrPolicyRejected) {
+		t.Fatalf("got %v, want policy rejection", err)
+	}
+	if peer.recoveries != 1 || peer.committed.Generation != 1 {
+		t.Fatalf("validation rejection altered the active generation: %+v", peer)
+	}
+	peer.rejectPrepare = false
+	if err := r.UpdateOverrides(context.Background(), "p", rules); err != nil || peer.committed.Generation != 2 {
+		t.Fatalf("validation rejection fenced a later valid update: %v, %+v", err, peer)
+	}
+}
+
+func TestCommitAcknowledgementSurvivesCancellation(t *testing.T) {
+	cfg, _, addr := gatedConfig(t)
+	peer := &policyPeer{t: t, address: addr}
+	path := filepath.Join(t.TempDir(), "overrides.json")
+	r, err := core.StartWithEnforcement(context.Background(), cfg, peer, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	peer.beforeCommit = cancel
+	if err := r.UpdateOverrides(ctx, "p", []core.PolicyRule{{IP: "192.0.2.1", Action: "block"}}); err != nil {
+		t.Fatalf("durably acknowledged commit returned error: %v", err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("durably acknowledged override was rolled back: %v", err)
 	}
 }
