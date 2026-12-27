@@ -360,3 +360,32 @@ func TestRestoredCandidateRequiresHealthMeasurement(t *testing.T) {
 		t.Fatal("fresh passing check did not qualify candidate")
 	}
 }
+
+func TestTolerantRefreshPreservesLastWorkingInventory(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	var body atomic.Value
+	body.Store("socks://first.invalid:1080\nunknown://unsupported.invalid:1234")
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(body.Load().(string))) }))
+	defer server.Close()
+	roots := x509.NewCertPool()
+	roots.AddCert(server.Certificate())
+	m, err := Open(filepath.Join(dir, "cache"), []source.Input{{Name: "one", URL: server.URL, SkipInvalid: true}}, source.Options{Roots: roots})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	if err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	id := m.Snapshot()[0].ID
+	body.Store("unknown://unsupported.invalid:1234")
+	if err := m.Refresh(context.Background()); err == nil {
+		t.Fatal("all-invalid refresh accepted")
+	}
+	if !m.PinPresent(id, "one") {
+		t.Fatal("last usable inventory lost")
+	}
+}

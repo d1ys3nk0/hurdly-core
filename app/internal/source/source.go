@@ -24,8 +24,9 @@ import (
 
 // Input contains either a subscription URL or inline data. Names identify membership.
 type Input struct {
-	Name, URL string
-	Data      []byte
+	Name, URL   string
+	Data        []byte
+	SkipInvalid bool `json:",omitempty"`
 }
 type Membership struct{ Source, Label string }
 
@@ -35,7 +36,13 @@ type Candidate struct {
 	Options    json.RawMessage
 	Membership []Membership
 }
-type Options struct{ Roots *x509.CertPool }
+
+// Report contains bounded aggregate counts and never contains source data.
+type Report struct{ Malformed, Unsupported int }
+type Options struct {
+	Roots  *x509.CertPool
+	Report func(Report)
+}
 
 const maxBytes = 1 << 20
 
@@ -102,12 +109,20 @@ func Import(ctx context.Context, inputs []Input, opts Options) ([]Candidate, err
 		return nil, invalid
 	}
 	result := []Candidate{}
+	report := Report{}
+	defer func() {
+		if opts.Report != nil {
+			opts.Report(report)
+		}
+	}()
 	indexes := map[string]int{}
 	for i, in := range inputs {
 		if errs[i] != nil {
 			return nil, &ImportError{Index: i, Category: ErrorFetch}
 		}
-		nodes, err := parse(data[i])
+		nodes, skipped, err := parseInput(data[i], in.SkipInvalid)
+		report.Malformed += skipped.Malformed
+		report.Unsupported += skipped.Unsupported
 		if err != nil {
 			category := ErrorMalformed
 			if errors.Is(err, unsupported) {
@@ -174,6 +189,97 @@ func fetch(ctx context.Context, raw string, roots *x509.CertPool) ([]byte, error
 type node struct {
 	options map[string]any
 	label   string
+}
+
+func parseInput(data []byte, tolerant bool) ([]node, Report, error) {
+	s := strings.TrimSpace(string(data))
+	if s != "" && !strings.Contains(s, "://") && !strings.HasPrefix(s, "{") {
+		var b []byte
+		var err error
+		for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
+			b, err = enc.DecodeString(s)
+			if err == nil {
+				break
+			}
+		}
+		if err != nil || len(b) > maxBytes {
+			return nil, Report{}, invalid
+		}
+		s = strings.TrimSpace(string(b))
+	}
+	if !tolerant {
+		nodes, err := parse([]byte(s))
+		return nodes, Report{}, err
+	}
+	var nodes []node
+	var report Report
+	record := func(err error) {
+		if errors.Is(err, unsupported) {
+			report.Unsupported++
+		} else {
+			report.Malformed++
+		}
+	}
+	if strings.HasPrefix(s, "{") {
+		d := json.NewDecoder(strings.NewReader(s))
+		if uniqueJSON(d, 0) != nil {
+			return nil, report, invalid
+		}
+		if _, e := d.Token(); e != io.EOF {
+			return nil, report, invalid
+		}
+		var envelope struct {
+			Outbounds []json.RawMessage `json:"outbounds"`
+		}
+		d = json.NewDecoder(strings.NewReader(s))
+		d.DisallowUnknownFields()
+		if err := d.Decode(&envelope); err != nil {
+			return nil, report, invalid
+		}
+		if len(envelope.Outbounds) == 0 || len(envelope.Outbounds) > 4096 {
+			return nil, report, invalid
+		}
+		for _, raw := range envelope.Outbounds {
+			var n jsonNode
+			decoder := json.NewDecoder(bytes.NewReader(raw))
+			decoder.DisallowUnknownFields()
+			if err := decoder.Decode(&n); err != nil {
+				if strings.HasPrefix(err.Error(), "json: unknown field ") {
+					record(unsupported)
+				} else {
+					record(invalid)
+				}
+				continue
+			}
+			m, err := normalize(n)
+			if err != nil {
+				record(err)
+				continue
+			}
+			nodes = append(nodes, node{options: m, label: n.Tag})
+		}
+	} else {
+		lines := strings.Split(s, "\n")
+		if len(lines) > 4096 {
+			return nil, report, invalid
+		}
+		for _, line := range lines {
+			line = strings.TrimSpace(line)
+			if line == "" {
+				continue
+			}
+			n, err := link(line)
+			if err != nil {
+				record(err)
+				continue
+			}
+			nodes = append(nodes, n)
+		}
+	}
+	if len(nodes) == 0 {
+		return nil, report, invalid
+	}
+	return nodes, report, nil
 }
 
 func parse(data []byte) ([]node, error) {

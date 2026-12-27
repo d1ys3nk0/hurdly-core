@@ -158,3 +158,37 @@ func TestErrorCategoriesAndEquivalentReality(t *testing.T) {
 		t.Fatalf("equivalence: %v %d", err, len(got))
 	}
 }
+
+func TestTolerantImportSkipsUnsupportedAndMalformedEntries(t *testing.T) {
+	input := source.Input{Name: "mixed", Data: []byte("socks://proxy.example:1080\nvless://00000000-0000-0000-0000-000000000001@proxy.example:443?security=reality&spx=secret\nnot a link"), SkipInvalid: true}
+	var report source.Report
+	got, err := source.Import(context.Background(), []source.Input{input}, source.Options{Report: func(r source.Report) { report = r }})
+	if err != nil || len(got) != 1 || report.Unsupported != 1 || report.Malformed != 1 {
+		t.Fatalf("got %d candidates, report %+v, error %v", len(got), report, err)
+	}
+	input.SkipInvalid = false
+	if got, err := source.Import(context.Background(), []source.Input{input}, source.Options{}); err == nil || len(got) != 0 {
+		t.Fatal("strict import accepted a mixed source")
+	}
+}
+
+func TestTolerantJSONSkipsOnlyInvalidOutbounds(t *testing.T) {
+	input := source.Input{Name: "mixed", SkipInvalid: true, Data: []byte(`{"outbounds":[{"type":"socks","server":"valid.example","server_port":1080},{"type":"vless","server":"bad.example","server_port":443,"tls":{"unknown":"secret"}}]}`)}
+	var report source.Report
+	got, err := source.Import(context.Background(), []source.Input{input}, source.Options{Report: func(r source.Report) { report = r }})
+	if err != nil || len(got) != 1 || report.Unsupported != 1 {
+		t.Fatalf("got %d candidates, report %+v, error %v", len(got), report, err)
+	}
+}
+
+func TestTolerantImportRejectsAmbiguousJSONAndAllInvalidSources(t *testing.T) {
+	for _, data := range []string{
+		`{"outbounds":[{"type":"socks","type":"http","server":"one.invalid","server_port":1080}]}`,
+		"vless://00000000-0000-0000-0000-000000000001@proxy.example:443?security=reality&spx=secret",
+	} {
+		got, err := source.Import(context.Background(), []source.Input{{Name: "test", Data: []byte(data), SkipInvalid: true}}, source.Options{})
+		if err == nil || len(got) != 0 {
+			t.Fatal("invalid source was accepted")
+		}
+	}
+}
