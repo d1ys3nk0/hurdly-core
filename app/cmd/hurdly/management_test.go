@@ -43,6 +43,12 @@ func TestManagedRuntimeReloadAndControls(t *testing.T) {
 	if err := os.WriteFile(tokenFile, []byte(token), 0600); err != nil {
 		t.Fatal(err)
 	}
+	metricsFile := filepath.Join(dir, "metrics-token")
+	metricsToken := strings.Repeat("m", 32)
+	if err := os.WriteFile(metricsFile, []byte(metricsToken), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HURDLY_METRICS_TOKEN_FILE", metricsFile)
 	t.Setenv("HURDLY_CONTROL_TOKEN_FILE", tokenFile)
 	t.Setenv("HURDLY_CONTROL_ADDRESS", control)
 	t.Setenv("HURDLY_OVERRIDES_FILE", filepath.Join(dir, "overrides.json"))
@@ -94,8 +100,36 @@ func TestManagedRuntimeReloadAndControls(t *testing.T) {
 		}
 		return res.StatusCode, string(b)
 	}
-	if code, body := request("GET", "/v1/metrics", ""); code != 200 || !strings.Contains(body, `"live":true`) || !strings.Contains(body, `"state":"absent"`) || strings.Contains(body, `"name"`) || strings.Contains(body, "missing") {
+	if code, body := request("GET", "/v1/live", ""); code != 200 {
+		t.Fatalf("unavailable source should not trigger restart: %d %s", code, body)
+	}
+	if code, body := request("GET", "/v1/metrics", ""); code != 200 || !strings.Contains(body, `"source_exclusions":0`) || !strings.Contains(body, `"live":true`) || !strings.Contains(body, `"state":"absent"`) || strings.Contains(body, `"name"`) || strings.Contains(body, "missing") {
 		t.Fatalf("metrics response: %d %s", code, body)
+	}
+	scraper, err := management.NewClient(control, metricsToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, endpoint := range []string{"/v1/prometheus", "/v1/status", "/v1/events", "/v1/metrics"} {
+		resp, err := scraper.Do(context.Background(), "GET", endpoint, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if endpoint == "/v1/prometheus" {
+			if resp.StatusCode != 200 || !strings.Contains(string(data), `hurdly_pool_active{pool="0"} 0`) || !strings.Contains(string(data), "hurdly_source_exclusions 0") || strings.Contains(string(data), "missing") {
+				t.Fatalf("scrape: %d %s", resp.StatusCode, data)
+			}
+		} else if resp.StatusCode != 401 {
+			t.Fatalf("metrics token authorized for %s", endpoint)
+		}
+	}
+	if code, _ := request("GET", "/v1/prometheus", ""); code != 401 {
+		t.Fatal("scrape must use separate token")
 	}
 	statusPath := filepath.Join(dir, "watchdog.json")
 	t.Setenv("HURDLY_WATCHDOG_STATUS_FILE", statusPath)
@@ -271,6 +305,9 @@ func TestCLISelectAndResurvey(t *testing.T) {
 			t.Fatalf("%v: %v %s", args, e, b)
 		}
 		return b
+	}
+	if out := run("live"); !strings.Contains(string(out), `"live":true`) {
+		t.Fatalf("liveness response: %s", out)
 	}
 	var snapshot management.Snapshot
 	deadline := time.Now().Add(5 * time.Second)

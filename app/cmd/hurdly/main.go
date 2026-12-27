@@ -27,7 +27,7 @@ func main() {
 				os.Exit(code)
 			}
 			return
-		case "status", "pools", "servers", "events", "select", "resurvey", "diagnose", "reload":
+		case "live", "status", "pools", "servers", "events", "select", "resurvey", "diagnose", "reload":
 			if err := control(os.Args[1:]); err != nil {
 				fmt.Fprintln(os.Stderr, err)
 				os.Exit(1)

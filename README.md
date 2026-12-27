@@ -8,7 +8,7 @@ Install Go 1.26 or later and [Task](https://taskfile.dev/). The module lives in 
 
 The Go module and pinned engine require Go 1.26.
 
-The CLI provides `version`, `run`, `check`, `watchdog`, `status`, `pools`, `servers`, `events`, `select`, `resurvey`, `diagnose`, and `reload`. See [management controls](app/docs/management.md) for control commands.
+The CLI provides `version`, `run`, `check`, `watchdog`, `live`, `status`, `pools`, `servers`, `events`, `select`, `resurvey`, `diagnose`, and `reload`. See [management controls](app/docs/management.md) for control commands.
 
 ## Integration
 

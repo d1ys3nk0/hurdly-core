@@ -156,6 +156,14 @@ func HandlerWithEvents(token, eventsToken string, backend Backend, hub *Hub) (ht
 		return nil, errors.New("token, backend and event hub are required")
 	}
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/live", func(w http.ResponseWriter, r *http.Request) {
+		b, ok := backend.(interface{ RecoveryLive() bool })
+		if !ok || !b.RecoveryLive() {
+			http.Error(w, "recovery unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		respond(w, map[string]bool{"live": true}, nil)
+	})
 	mux.HandleFunc("GET /v1/metrics", func(w http.ResponseWriter, r *http.Request) {
 		if b, ok := backend.(interface {
 			Metrics(context.Context) (any, error)

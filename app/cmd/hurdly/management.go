@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -88,6 +89,8 @@ func (m *managedRuntime) Snapshot(context.Context) (management.Snapshot, error) 
 	return s, nil
 }
 
+func (m *managedRuntime) RecoveryLive() bool { return m.runtime.RecoveryLive() }
+
 // Metrics reports aggregate values and per-pool ordinals, never configuration labels.
 func (m *managedRuntime) Metrics(context.Context) (any, error) {
 	m.mu.Lock()
@@ -122,9 +125,11 @@ func (m *managedRuntime) Metrics(context.Context) (any, error) {
 		UDP               int64            `json:"active_udp"`
 		Blocked           uint64           `json:"blocked_total"`
 		SourceFailures    int              `json:"source_failures"`
+		SourceExclusions  int              `json:"source_exclusions"`
 		KillSwitchEnabled int              `json:"kill_switch_enabled_inbounds"`
 	}
-	v := metrics{Live: true, Ready: len(m.cfg.Pools) > 0, Pools: make([]poolMetrics, 0, min(len(m.cfg.Pools), 4096)), Inbounds: make([]inboundMetrics, 0, min(len(m.cfg.Listeners), 4096)), Truncated: len(m.cfg.Pools) > 4096 || len(m.cfg.Listeners) > 4096, SourceFailures: m.runtime.SourceFailures()}
+	v := metrics{Live: m.RecoveryLive(), Ready: len(m.cfg.Pools) > 0, Pools: make([]poolMetrics, 0, min(len(m.cfg.Pools), 4096)), Inbounds: make([]inboundMetrics, 0, min(len(m.cfg.Listeners), 4096)), Truncated: len(m.cfg.Pools) > 4096 || len(m.cfg.Listeners) > 4096, SourceFailures: m.runtime.SourceFailures()}
+	v.SourceExclusions = m.runtime.SourceExclusions()
 	v.Watchdog.State = watchdog.Absent
 	maxAge := 150 * time.Second
 	if raw := os.Getenv("HURDLY_WATCHDOG_MAX_AGE"); raw != "" {
@@ -290,6 +295,43 @@ func readTokenFile(path string) (string, error) {
 	}
 	return token, nil
 }
+
+// Only the scrape token can access the aggregate Prometheus view.
+func (m *managedRuntime) withScrape(next http.Handler, token string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/prometheus" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+token)) != 1 {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		if r.Method != http.MethodGet {
+			http.Error(w, "GET required", http.StatusMethodNotAllowed)
+			return
+		}
+		m.mu.Lock()
+		pools := m.cfg.Pools
+		m.mu.Unlock()
+		var body, reserve strings.Builder
+		fmt.Fprintf(&body, "# TYPE hurdly_source_failures gauge\nhurdly_source_failures %d\n", m.runtime.SourceFailures())
+		fmt.Fprintf(&body, "# TYPE hurdly_source_exclusions gauge\nhurdly_source_exclusions %d\n", m.runtime.SourceExclusions())
+		fmt.Fprintln(&body, "# TYPE hurdly_pool_active gauge")
+		fmt.Fprintln(&reserve, "# TYPE hurdly_pool_reserve gauge")
+		for i, p := range pools {
+			// A configured pool awaiting its first inventory has no admitted members.
+			state, _ := m.runtime.Snapshot(p.Name)
+			fmt.Fprintf(&reserve, "hurdly_pool_reserve{pool=\"%d\"} %d\n", i, len(state.Reserve))
+			fmt.Fprintf(&body, "hurdly_pool_active{pool=\"%d\"} %d\n", i, len(state.Active))
+		}
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		io.WriteString(w, body.String())
+		io.WriteString(w, reserve.String())
+	})
+}
+
 func startManaged(ctx context.Context, path string, c *config.Config) (*engine.PortableRuntime, func(), error) {
 	address, token, err := controlSettings()
 	if err != nil {
@@ -303,6 +345,16 @@ func startManaged(ctx context.Context, path string, c *config.Config) (*engine.P
 		}
 		if eventsToken == token {
 			return nil, nil, errors.New("event token must differ from control token")
+		}
+	}
+	metricsToken := ""
+	if metricsPath := os.Getenv("HURDLY_METRICS_TOKEN_FILE"); metricsPath != "" {
+		metricsToken, err = readTokenFile(metricsPath)
+		if err != nil {
+			return nil, nil, err
+		}
+		if metricsToken == token || metricsToken == eventsToken {
+			return nil, nil, errors.New("metrics token must differ from control and event tokens")
 		}
 	}
 	startHook, stopHook := os.Getenv("HURDLY_HOOK_START"), os.Getenv("HURDLY_HOOK_STOP")
@@ -341,6 +393,9 @@ func startManaged(ctx context.Context, path string, c *config.Config) (*engine.P
 		runtime.Close()
 		listener.Close()
 		return nil, nil, err
+	}
+	if metricsToken != "" {
+		handler = m.withScrape(handler, metricsToken)
 	}
 	if startHook != "" {
 		if err := (management.Hook{Executable: startHook, Timeout: 5 * time.Second}).Run(ctx); err != nil {
@@ -393,6 +448,11 @@ func control(args []string) error {
 	}
 	method, path, body := "GET", "/v1/status", ""
 	switch args[0] {
+	case "live":
+		if len(args) != 1 {
+			return errors.New("invalid arguments")
+		}
+		path = "/v1/live"
 	case "status", "pools", "servers":
 		if len(args) != 1 {
 			return errors.New("invalid arguments")
@@ -433,6 +493,11 @@ func control(args []string) error {
 	}
 	ctx, cancel := signalContext()
 	defer cancel()
+	if path == "/v1/live" {
+		var stop context.CancelFunc
+		ctx, stop = context.WithTimeout(ctx, 5*time.Second)
+		defer stop()
+	}
 	response, err := client.Do(ctx, method, path, strings.NewReader(body))
 	if err != nil {
 		return errors.New("control request failed")

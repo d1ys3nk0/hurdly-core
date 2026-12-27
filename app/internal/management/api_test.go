@@ -293,3 +293,36 @@ func TestMetricsRequiresControlToken(t *testing.T) {
 		}
 	}
 }
+
+type progressBackend struct {
+	backend
+	live bool
+}
+
+func (b progressBackend) RecoveryLive() bool { return b.live }
+
+func TestRecoveryLiveness(t *testing.T) {
+	for _, test := range []struct {
+		live  bool
+		token string
+		want  int
+	}{
+		{true, "control", http.StatusOK},
+		{false, "control", http.StatusServiceUnavailable},
+		{true, "events", http.StatusUnauthorized},
+		{false, "", http.StatusUnauthorized},
+	} {
+		hub, _ := management.NewHub(1, 1)
+		h, err := management.HandlerWithEvents("control", "events", progressBackend{live: test.live}, hub)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodGet, "/v1/live", nil)
+		req.Header.Set("Authorization", "Bearer "+test.token)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != test.want {
+			t.Errorf("live=%t, token=%q: got %d, want %d", test.live, test.token, w.Code, test.want)
+		}
+	}
+}

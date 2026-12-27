@@ -4,8 +4,18 @@ The portable runtime can expose an authenticated version 1 HTTP API on a loopbac
 
 Run `hurdly run CONFIG.json` with those settings to enable the API. Without the token-file setting the portable runtime runs without management. `hurdly status`, `pools`, and `servers` return a JSON snapshot with policy defaults, kill-switch settings, and the number of failed source imports. `hurdly select POOL SERVER`, `resurvey POOL`, `diagnose INBOUND DESTINATION`, `reload`, and `events` call the corresponding controls. Selection requires a manual pool and a freshly verified member. Diagnostics report the policy decision and mark the observed exit as unknown when no correlated transfer is available. Events begin with a fresh snapshot; subsequent sequenced updates signal clients to fetch status again. Slow or excess subscribers are disconnected or rejected and can reconnect for a new snapshot.
 
+Use `hurdly live` for a supervisor check with a five-second timeout. It requests `GET /v1/live` with the control token. HTTP 200 means the recovery loop is responsive or no recovery work is scheduled. HTTP 503 indicates stalled recovery. A process can be live with zero eligible servers. Check readiness and the independent watchdog separately before routing traffic.
+
+The authenticated `GET /v1/metrics` response includes `source_exclusions`, the aggregate number of skipped entries in the latest import, separately from `source_failures`, the count of unavailable sources.
+
 Reload accepts policy changes only. Invalid configurations or changes to other resources fail without replacing the active policy. Source import failures and incomplete pool qualification remain visible through readiness; they do not prove an end-to-end transfer.
 
 Optional `HURDLY_HOOK_START` and `HURDLY_HOOK_STOP` name absolute executable paths. Each runs without a shell or inherited environment, with output discarded and a five-second limit. On Darwin and Linux, the process group is terminated when the hook completes or times out. Hooks are unsupported on other platforms. A start-hook failure prevents managed startup; a stop-hook failure produces a generic warning. Hook programs must not detach from their process group.
 
 Optionally set `HURDLY_EVENTS_TOKEN_FILE` on the running process to a separate private token file with the same validation rules. This token authorizes only `GET /v1/events`; it must differ from the control token.
+
+## Read-only Prometheus access
+
+Set `HURDLY_METRICS_TOKEN_FILE` alongside the control token file to enable `GET /v1/prometheus` on the same loopback listener. Use a distinct private token file with the same permissions as the control token. Configure the collector to send only the metrics bearer token. This token cannot read control responses, subscribe to events or change routing.
+
+The gauges `hurdly_pool_active` and `hurdly_pool_reserve` use the zero-based configuration order as the `pool` label. For example, `hurdly_pool_active{pool="0"} < 3` detects low capacity in the first pool. The counts measure admitted members. Check [watchdog transfers](monitoring.md) for actual reachability. The unlabeled gauges `hurdly_source_failures` and `hurdly_source_exclusions` distinguish unavailable sources from skipped entries.
