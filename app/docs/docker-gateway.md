@@ -4,16 +4,16 @@ Build the image from the standalone application context, then start the default 
 
 ```sh
 docker build -t hurdly:local app
-docker run --rm --read-only -p 127.0.0.1:18080:8080/tcp hurdly:local
+docker run --rm --read-only --network host hurdly:local
 ```
 
-Configure a client to use `http://127.0.0.1:18080` as its HTTP proxy. The bundled configuration routes directly to destinations; it does not provide VPN tunneling or upstream proxy selection. The proxy has no authentication. The published port is limited to host loopback, but containers sharing its Docker network may also reach it. Use only a trusted Docker host and network, and do not publish it on a public interface. Docker network and firewall behavior varies by platform; verify access in your environment.
+Configure a client to use `http://127.0.0.1:8080` as its HTTP proxy. The bundled configuration routes directly to destinations; it does not provide VPN tunneling or upstream proxy selection. The proxy has no authentication. The host network lets the proxy bind directly to host loopback instead of exposing an unauthenticated listener on a Docker bridge. Host networking support varies by Docker platform; verify access in your environment. Other processes sharing the host network namespace can reach the proxy.
 
 To inspect the version without starting the gateway, run `docker run --rm hurdly:local version`. The planned registry image name is `ghcr.io/d1ys3nk0/hurdly`.
 
 The default version is `dev`. Release builders can pass `--build-arg VERSION=v1.2.3`; pass `--build-arg REVISION=<commit>` to identify the source revision in the image label. Use only public values, never secrets. The revision defaults to `unknown`. The image embeds the engine and uses the same `with_quic,with_utls` tags as the app build. It runs as UID and GID 65532, includes the system CA bundle, and starts the executable directly so it receives termination signals. The image contains no shell.
 
-Mount configuration and source files read-only, with permissions permitting UID 65532 to read them. Mount any credentials separately; never place them in the build context, image, build arguments, or command line. The management token must be a regular file private to the container user, as described in [management controls](management.md). Provision a private writable directory owned by UID 65532 for any state required by your configuration. Source refresh persistence is not yet wired into the runtime; see [source refresh](source-refresh.md).
+Mount configuration and source files read-only, with permissions permitting UID 65532 to read them. Mount any credentials separately; never place them in the build context, image, build arguments, or command line. The management token must be a regular file private to the container user, as described in [management controls](management.md). Provision a private writable directory owned by UID 65532 for any state required by your configuration. See [source refresh](source-refresh.md) for persistence details.
 
 For example, after preparing a compatible configuration and private files under absolute host paths:
 
@@ -28,4 +28,4 @@ docker run --rm --read-only \
 
 The configuration determines listener addresses, allowed sources, authentication, and routing. A container loopback address is not the host loopback address, and published traffic may arrive with a bridge address. Explicitly allow only intended client networks and verify the resulting access before use. The example portable configuration restricts clients to loopback and therefore does not automatically grant access to Docker bridge clients. Management binds to container loopback; run management commands in the same container network namespace with access to the private token. Readiness is distinct from a successful end-to-end transfer.
 
-Gateway mode needs no TUN device, privileged mode, `NET_ADMIN`, PDM, or Tailscale. UDP publication and an independent watchdog from the image are planned for their respective downstream features; they are not established by this image. Do not publish a UDP port or rely on a watchdog until those features are implemented and verified.
+Gateway mode needs no TUN device, privileged mode, `NET_ADMIN`, PDM, or Tailscale. See [gateway acceptance](gateway-acceptance-docker.md) for UDP and watchdog coverage.
