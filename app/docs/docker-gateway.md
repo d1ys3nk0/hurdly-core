@@ -26,6 +26,12 @@ docker run --rm --read-only \
   hurdly:local run /config/gateway.json
 ```
 
+### Environment inputs
+
+Set `HURDLY_CONFIG_BASE64` to the encoded portable configuration and run the image with `run --config-env`. A subscription can reference its own encoded environment value, for example `{"name":"psg","env_base64":"HURDLY_PSG_URL_BASE64"}`. Set `HURDLY_CONTROL_TOKEN_BASE64` and `HURDLY_METRICS_TOKEN_BASE64` to enable management and authenticated scraping. File and environment inputs can be combined across roles.
+
+Supply the variables through your deployment's secret settings. Base64 preserves input bytes, and anyone with access to the deployment settings, container environment, or Swarm service specification can read the encoded values. Restart or redeploy to change environment inputs. See [portable configuration](configuration.md) and [management controls](management.md) for validation and permissions.
+
 The configuration determines listener addresses, allowed sources, authentication, and routing. A container loopback address is not the host loopback address, and published traffic may arrive with a bridge address. Explicitly allow only intended client networks and verify the resulting access before use. The example portable configuration restricts clients to loopback and therefore does not automatically grant access to Docker bridge clients. Management binds to container loopback; run management commands in the same container network namespace with access to the private token. Readiness is distinct from a successful end-to-end transfer.
 
 Gateway mode needs no TUN device, privileged mode, `NET_ADMIN`, PDM, or Tailscale. See [gateway acceptance](gateway-acceptance-docker.md) for UDP and watchdog coverage.

@@ -3,14 +3,15 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
 	"syscall"
 
-	"github.com/d1ys3nk0/hurdly-core/app/core"
 	"github.com/d1ys3nk0/hurdly-core/app/internal/config"
 	"github.com/d1ys3nk0/hurdly-core/app/internal/engine"
+	"github.com/d1ys3nk0/hurdly-core/app/internal/secretinput"
 	"github.com/d1ys3nk0/hurdly-core/app/internal/sourcestate"
 )
 
@@ -47,11 +48,7 @@ func main() {
 		return
 	}
 	if len(os.Args) == 3 && os.Args[1] == "check" {
-		c, err := core.Load(os.Args[2])
-		if err == nil {
-			err = core.Validate(c)
-		}
-		if err != nil {
+		if err := checkConfiguration(os.Args[2]); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
@@ -59,7 +56,7 @@ func main() {
 		return
 	}
 	if len(os.Args) != 3 || os.Args[1] != "run" {
-		fmt.Fprintln(os.Stderr, "usage: hurdly version | hurdly run CONFIG.json | hurdly check CONFIG.json | hurdly config init --udp")
+		fmt.Fprintln(os.Stderr, "usage: hurdly version | hurdly run (CONFIG.json | --config-env) | hurdly check (CONFIG.json | --config-env) | hurdly config init --udp")
 		os.Exit(2)
 	}
 	if err := run(os.Args[2]); err != nil {
@@ -68,59 +65,89 @@ func main() {
 	}
 }
 
-func run(path string) error {
+const configEnvFlag = "--config-env"
+
+func loadEnvironmentConfig() (*config.Config, error) {
+	data, err := secretinput.DecodeBase64(os.Getenv("HURDLY_CONFIG_BASE64"), config.MaxSize)
+	if err != nil {
+		return nil, errors.New("HURDLY_CONFIG_BASE64 must contain a Base64-encoded portable configuration")
+	}
+	return config.Parse(data, ".")
+}
+
+func checkConfiguration(input string) error {
+	load := func() (*config.Config, error) { return config.Load(input) }
+	if input == configEnvFlag {
+		load = loadEnvironmentConfig
+	}
+	cfg, err := load()
+	if err != nil {
+		return err
+	}
+	return engine.ValidatePortable(cfg)
+}
+
+func run(input string) error {
+	ctx, stop := signalContext()
+	defer stop()
+	if input == configEnvFlag {
+		cfg, err := loadEnvironmentConfig()
+		if err != nil {
+			return err
+		}
+		return runPortable(ctx, cfg, "")
+	}
+
+	path := input
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return fmt.Errorf("read configuration: %w", err)
 	}
-	ctx, stop := signalContext()
-	defer stop()
 	var fields map[string]json.RawMessage
 	_ = json.Unmarshal(data, &fields)
-	var instance interface{ Close() error }
-	var stopControl func()
 	if _, portable := fields["listeners"]; portable {
-		if statePath := os.Getenv("HURDLY_SOURCE_STATE_FILE"); statePath != "" {
-			lock, err := sourcestate.LockGateway(statePath)
-			if err != nil {
-				return err
-			}
-			defer lock.Close()
+		cfg, err := config.Load(path)
+		if err != nil {
+			return err
 		}
-		var running interface {
-			Close() error
-			SourceFailures() int
+		return runPortable(ctx, cfg, path)
+	}
+	instance, err := engine.Start(ctx, data)
+	if err != nil {
+		return err
+	}
+	<-ctx.Done()
+	return instance.Close()
+}
+
+func runPortable(ctx context.Context, cfg *config.Config, path string) error {
+	if statePath := os.Getenv("HURDLY_SOURCE_STATE_FILE"); statePath != "" {
+		lock, err := sourcestate.LockGateway(statePath)
+		if err != nil {
+			return err
 		}
-		if os.Getenv("HURDLY_CONTROL_TOKEN_FILE") != "" {
-			c, loadErr := config.Load(path)
-			if loadErr != nil {
-				return loadErr
-			}
-			running, stopControl, err = startManaged(ctx, path, c)
-		} else {
-			var c *core.Config
-			c, err = core.Load(path)
-			if err == nil {
-				running, err = core.Start(ctx, c)
-			}
-		}
-		if err == nil {
-			instance = running
-			if running.SourceFailures() > 0 {
-				fmt.Fprintln(os.Stderr, "warning: one or more sources unavailable")
-			}
-		}
+		defer lock.Close()
+	}
+
+	var runtime *engine.PortableRuntime
+	var stopControl func()
+	var err error
+	if tokenConfigured("CONTROL") || tokenConfigured("EVENTS") || tokenConfigured("METRICS") {
+		runtime, stopControl, err = startManaged(ctx, path, cfg)
 	} else {
-		instance, err = engine.Start(ctx, data)
+		runtime, err = engine.StartPortableRuntime(ctx, cfg, engine.PortableOptions{})
 	}
 	if err != nil {
 		return err
+	}
+	if runtime.SourceFailures() > 0 {
+		fmt.Fprintln(os.Stderr, "warning: one or more sources unavailable")
 	}
 	<-ctx.Done()
 	if stopControl != nil {
 		stopControl()
 	}
-	return instance.Close()
+	return runtime.Close()
 }
 
 func signalContext() (context.Context, context.CancelFunc) {

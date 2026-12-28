@@ -17,11 +17,12 @@ import (
 	"github.com/d1ys3nk0/hurdly-core/app/internal/health"
 )
 
-const maxSize = 1 << 20
+const MaxSize = 1 << 20
 
 type Source struct {
 	Name              string `json:"name"`
-	Path              string `json:"path"`
+	Path              string `json:"path,omitempty"`
+	EnvBase64         string `json:"env_base64,omitempty"`
 	SkipInvalid       bool   `json:"skip_invalid,omitempty"`
 	AllowInsecureHTTP bool   `json:"allow_insecure_http,omitempty"`
 }
@@ -201,9 +202,17 @@ func Load(path string) (*Config, error) {
 		return nil, errors.New("cannot open configuration")
 	}
 	defer f.Close()
-	data, err := io.ReadAll(io.LimitReader(f, maxSize+1))
-	if err != nil || len(data) > maxSize {
+	data, err := io.ReadAll(io.LimitReader(f, MaxSize+1))
+	if err != nil || len(data) > MaxSize {
 		return nil, errors.New("cannot read configuration or size limit exceeded")
+	}
+	return Parse(data, filepath.Dir(path))
+}
+
+// Parse validates a portable configuration and resolves relative source paths against dir.
+func Parse(data []byte, dir string) (*Config, error) {
+	if len(data) > MaxSize {
+		return nil, errors.New("configuration size limit exceeded")
 	}
 	d := json.NewDecoder(bytes.NewReader(data))
 	if err := scan(d, 0); err != nil {
@@ -221,12 +230,12 @@ func Load(path string) (*Config, error) {
 	if err := c.validate(); err != nil {
 		return nil, err
 	}
-	dir, err := filepath.Abs(filepath.Dir(path))
+	dir, err := filepath.Abs(dir)
 	if err != nil {
 		return nil, errors.New("cannot resolve configuration directory")
 	}
 	for i := range c.Sources {
-		if !filepath.IsAbs(c.Sources[i].Path) {
+		if c.Sources[i].Path != "" && !filepath.IsAbs(c.Sources[i].Path) {
 			c.Sources[i].Path = filepath.Join(dir, c.Sources[i].Path)
 		}
 	}
@@ -302,8 +311,11 @@ func (c *Config) validate() error {
 	var addresses []endpoint
 	tunSeen := false
 	for i, s := range c.Sources {
-		if s.Name == "" || s.Path == "" || sources[s.Name] {
-			return fmt.Errorf("sources[%d]: name or path missing, or duplicate name", i)
+		if s.Name == "" || sources[s.Name] {
+			return fmt.Errorf("sources[%d]: missing or duplicate name", i)
+		}
+		if (s.Path == "") == (s.EnvBase64 == "") || strings.ContainsAny(s.EnvBase64, "=\x00") {
+			return fmt.Errorf("sources[%d]: specify exactly one path or env_base64", i)
 		}
 		sources[s.Name] = true
 	}

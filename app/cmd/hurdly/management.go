@@ -23,6 +23,7 @@ import (
 	"github.com/d1ys3nk0/hurdly-core/app/internal/policygate"
 	"github.com/d1ys3nk0/hurdly-core/app/internal/pool"
 	"github.com/d1ys3nk0/hurdly-core/app/internal/routing"
+	"github.com/d1ys3nk0/hurdly-core/app/internal/secretinput"
 	"github.com/d1ys3nk0/hurdly-core/app/internal/watchdog"
 )
 
@@ -265,6 +266,9 @@ func (m *managedRuntime) Reload(ctx context.Context) error {
 	if !m.gate.Ready() {
 		return management.ErrUnavailable
 	}
+	if m.path == "" {
+		return errors.New("environment configuration requires a restart")
+	}
 	next, err := config.Load(m.path)
 	if err != nil {
 		return err
@@ -289,13 +293,12 @@ func (m *managedRuntime) Reload(ctx context.Context) error {
 	return nil
 }
 func controlSettings() (string, string, error) {
-	path := os.Getenv("HURDLY_CONTROL_TOKEN_FILE")
-	if path == "" {
-		return "", "", errors.New("HURDLY_CONTROL_TOKEN_FILE is required")
-	}
-	token, err := readTokenFile(path)
+	token, err := configuredToken("CONTROL")
 	if err != nil {
 		return "", "", err
+	}
+	if token == "" {
+		return "", "", errors.New("a HURDLY_CONTROL_TOKEN setting is required")
 	}
 	address := os.Getenv("HURDLY_CONTROL_ADDRESS")
 	if address == "" {
@@ -303,6 +306,40 @@ func controlSettings() (string, string, error) {
 	}
 	return address, token, nil
 }
+
+const maxTokenSize = 4096
+
+func tokenConfigured(role string) bool {
+	prefix := "HURDLY_" + role + "_TOKEN"
+	_, plainSet := os.LookupEnv(prefix)
+	_, encodedSet := os.LookupEnv(prefix + "_BASE64")
+	return os.Getenv(prefix+"_FILE") != "" || plainSet || encodedSet
+}
+
+func configuredToken(role string) (string, error) {
+	prefix := "HURDLY_" + role + "_TOKEN"
+	file := os.Getenv(prefix + "_FILE")
+	plain, plainSet := os.LookupEnv(prefix)
+	encoded, encodedSet := os.LookupEnv(prefix + "_BASE64")
+	if (plainSet && encodedSet) || (file != "" && (plainSet || encodedSet)) {
+		return "", fmt.Errorf("multiple %s settings", prefix)
+	}
+	switch {
+	case plainSet:
+		return validateToken(plain)
+	case encodedSet:
+		data, err := secretinput.DecodeBase64(encoded, maxTokenSize)
+		if err != nil {
+			return "", fmt.Errorf("invalid %s_BASE64", prefix)
+		}
+		return validateToken(string(data))
+	case file != "":
+		return readTokenFile(file)
+	default:
+		return "", nil
+	}
+}
+
 func readTokenFile(path string) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -313,12 +350,16 @@ func readTokenFile(path string) (string, error) {
 	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
 		return "", errors.New("token file must be private and regular")
 	}
-	b, err := io.ReadAll(io.LimitReader(f, 4097))
-	if err != nil || len(b) > 4096 {
+	b, err := io.ReadAll(io.LimitReader(f, maxTokenSize+1))
+	if err != nil || len(b) > maxTokenSize {
 		return "", errors.New("invalid token file")
 	}
-	token := strings.TrimSpace(string(b))
-	if len(token) < 32 || strings.ContainsAny(token, "\r\n") {
+	return validateToken(string(b))
+}
+
+func validateToken(value string) (string, error) {
+	token := strings.TrimSpace(value)
+	if len(value) > maxTokenSize || len(token) < 32 || strings.ContainsAny(token, "\r\n") {
 		return "", errors.New("invalid token")
 	}
 	return token, nil
@@ -403,25 +444,19 @@ func startManagedWithEnforcement(ctx context.Context, path string, c *config.Con
 	if err != nil {
 		return nil, nil, err
 	}
-	eventsToken := ""
-	if eventPath := os.Getenv("HURDLY_EVENTS_TOKEN_FILE"); eventPath != "" {
-		eventsToken, err = readTokenFile(eventPath)
-		if err != nil {
-			return nil, nil, err
-		}
-		if eventsToken == token {
-			return nil, nil, errors.New("event token must differ from control token")
-		}
+	eventsToken, err := configuredToken("EVENTS")
+	if err != nil {
+		return nil, nil, err
 	}
-	metricsToken := ""
-	if metricsPath := os.Getenv("HURDLY_METRICS_TOKEN_FILE"); metricsPath != "" {
-		metricsToken, err = readTokenFile(metricsPath)
-		if err != nil {
-			return nil, nil, err
-		}
-		if metricsToken == token || metricsToken == eventsToken {
-			return nil, nil, errors.New("metrics token must differ from control and event tokens")
-		}
+	if eventsToken == token {
+		return nil, nil, errors.New("event token must differ from control token")
+	}
+	metricsToken, err := configuredToken("METRICS")
+	if err != nil {
+		return nil, nil, err
+	}
+	if metricsToken != "" && (metricsToken == token || metricsToken == eventsToken) {
+		return nil, nil, errors.New("metrics token must differ from control and event tokens")
 	}
 	startHook, stopHook := os.Getenv("HURDLY_HOOK_START"), os.Getenv("HURDLY_HOOK_STOP")
 	for _, path := range []string{startHook, stopHook} {

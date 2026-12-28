@@ -3,6 +3,7 @@ package sourcestate
 import (
 	"context"
 	"crypto/x509"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net"
@@ -407,10 +408,16 @@ func TestInputsPreserveTolerantSourceSetting(t *testing.T) {
 }
 
 func TestOptInHTTPSubscriptionRefresh(t *testing.T) {
+	for _, mode := range []string{"file", "environment"} {
+		t.Run(mode, func(t *testing.T) { testHTTPSubscriptionRefresh(t, mode) })
+	}
+}
+
+func testHTTPSubscriptionRefresh(t *testing.T, mode string) {
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
-		if r.URL.Path != "/secret" || r.URL.RawQuery != "token=secret" {
+		if r.URL.Path != "/secret" || r.URL.RawQuery != "token=fixture%2Bvalue&mode=a%26b" {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
@@ -421,11 +428,18 @@ func TestOptInHTTPSubscriptionRefresh(t *testing.T) {
 	if err := os.Chmod(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	path := filepath.Join(dir, "source")
-	if err := os.WriteFile(path, []byte(server.URL+"/secret?token=secret"), 0600); err != nil {
-		t.Fatal(err)
+	url := server.URL + "/secret?token=fixture%2Bvalue&mode=a%26b"
+	configured := []config.Source{{Name: "s", AllowInsecureHTTP: true}}
+	if mode == "environment" {
+		t.Setenv("HURDLY_FIXTURE_SOURCE", base64.StdEncoding.EncodeToString([]byte(url)))
+		configured[0].EnvBase64 = "HURDLY_FIXTURE_SOURCE"
+	} else {
+		path := filepath.Join(dir, "source")
+		if err := os.WriteFile(path, []byte(url), 0600); err != nil {
+			t.Fatal(err)
+		}
+		configured[0].Path = path
 	}
-	configured := []config.Source{{Name: "s", Path: path, AllowInsecureHTTP: true}}
 	inputs, err := InputsFromConfig(configured)
 	if err != nil {
 		t.Fatal(err)

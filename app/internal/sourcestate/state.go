@@ -14,6 +14,7 @@ import (
 	"sync"
 
 	"github.com/d1ys3nk0/hurdly-core/app/internal/config"
+	"github.com/d1ys3nk0/hurdly-core/app/internal/secretinput"
 	"time"
 
 	"github.com/d1ys3nk0/hurdly-core/app/internal/source"
@@ -226,18 +227,13 @@ func (m *Manager) Run(ctx context.Context, interval time.Duration) error {
 	}
 }
 
-// InputsFromConfig reads each explicitly configured source file. A file containing
-// a single HTTPS URL is a subscription; all other content is imported inline.
+// InputsFromConfig reads each configured file or Base64 environment payload.
+// A single HTTPS URL is a subscription; other content is imported inline.
 func InputsFromConfig(sources []config.Source) ([]source.Input, error) {
 	inputs := make([]source.Input, 0, len(sources))
 	for _, s := range sources {
-		f, err := openSource(s.Path)
+		b, err := readSource(s)
 		if err != nil {
-			return nil, errState
-		}
-		b, err := io.ReadAll(io.LimitReader(f, (1<<20)+1))
-		closeErr := f.Close()
-		if err != nil || closeErr != nil || len(b) > 1<<20 {
 			return nil, errState
 		}
 		value := strings.TrimSpace(string(b))
@@ -249,6 +245,26 @@ func InputsFromConfig(sources []config.Source) ([]source.Input, error) {
 		inputs = append(inputs, in)
 	}
 	return inputs, nil
+}
+
+func readSource(s config.Source) ([]byte, error) {
+	const limit = 1 << 20
+	if s.EnvBase64 != "" {
+		if s.Path != "" {
+			return nil, errState
+		}
+		return secretinput.DecodeBase64(os.Getenv(s.EnvBase64), limit)
+	}
+	f, err := openSource(s.Path)
+	if err != nil {
+		return nil, errState
+	}
+	b, err := io.ReadAll(io.LimitReader(f, limit+1))
+	closeErr := f.Close()
+	if err != nil || closeErr != nil || len(b) > limit {
+		return nil, errState
+	}
+	return b, nil
 }
 
 // PinPresent reports whether the exact pin still belongs to the source. Presence
