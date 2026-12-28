@@ -170,7 +170,7 @@ func acceptanceClient(t *testing.T) {
 		}
 		return nil
 	}
-	for _, c := range []struct{ method, path string }{{"GET", "apt-cache"}, {"POST", "litellm"}, {"POST", "stp"}} {
+	for _, c := range []struct{ method, path string }{{"GET", "apt-cache"}, {"POST", "litellm"}, {"POST", "mag"}} {
 		if err := request(c.method, c.path); err != nil {
 			t.Fatal(err)
 		}
