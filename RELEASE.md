@@ -11,7 +11,7 @@ The [CI workflow](.github/workflows/ci.yml) automatically builds and publishes t
 
 ## What runs
 
-1. Test on Linux and macOS, including race detection. Cross-build all five CLI targets.
+1. Test on Linux, including race detection. Cross-build all five CLI targets.
 2. In parallel, build the release archives from the tagged Git tree, bundle vendored source and per-target notices, and generate SHA-256 checksums. Package the same Linux binaries in an OCI image for amd64 and arm64.
 3. After all checks pass, publish `ghcr.io/d1ys3nk0/hurdly:<tag>`, check the public manifest against the built image and run its version command.
 4. Create a GitHub Release with generated notes and the image digest, upload the five CLI archives, corresponding source and checksums, and verify downloaded assets.
